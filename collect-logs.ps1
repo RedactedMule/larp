@@ -13,6 +13,17 @@ try {
         throw "Cannot find bin\larp.exe. Keep collect-logs.cmd and collect-logs.ps1 in the Larp folder next to the bin folder."
     }
 
+    $zipDirs = @((Join-Path $root 'logs'), $root)
+    $before = @{}
+    foreach ($directory in $zipDirs) {
+        if (Test-Path -LiteralPath $directory -PathType Container) {
+            Get-ChildItem -LiteralPath $directory -Filter 'larp-logs-*.zip' -File -ErrorAction SilentlyContinue |
+                ForEach-Object {
+                    $before[$_.FullName] = '{0}/{1}' -f $_.LastWriteTimeUtc.Ticks, $_.Length
+                }
+        }
+    }
+
     Write-Host 'Collecting Larp logs and settings...'
     $zipOutput = @(& $exe zip-logs 2>&1)
     $zipExitCode = $LASTEXITCODE
@@ -23,24 +34,25 @@ try {
         throw "larp.exe zip-logs failed with exit code $zipExitCode."
     }
 
-    # Use the exact path reported by zip-logs. Picking the newest archive by
-    # timestamp can silently modify an older/future-dated ZIP instead.
-    $zipLine = $zipOutput |
-        ForEach-Object { $_.ToString() } |
-        Where-Object { $_ -match '^Logs zipped \(.*\): (?<path>.+)$' } |
-        Select-Object -Last 1
-    if (-not $zipLine -or $zipLine -notmatch '^Logs zipped \(.*\): (?<path>.+)$') {
-        throw 'larp.exe completed, but did not report the diagnostic archive path.'
+    # Do not parse the path from zip-logs output: Windows PowerShell 5.1 decodes
+    # native stdout with the OEM code page, so a non-ASCII folder name becomes
+    # mojibake and Test-Path can miss the archive. Snapshot the archive set
+    # before/after instead; a future-dated archive that already existed is
+    # unchanged and is therefore not selected.
+    $zipCandidates = @()
+    foreach ($directory in $zipDirs) {
+        if (Test-Path -LiteralPath $directory -PathType Container) {
+            $zipCandidates += @(Get-ChildItem -LiteralPath $directory -Filter 'larp-logs-*.zip' -File -ErrorAction SilentlyContinue |
+                Where-Object {
+                    $stamp = '{0}/{1}' -f $_.LastWriteTimeUtc.Ticks, $_.Length
+                    -not $before.ContainsKey($_.FullName) -or $before[$_.FullName] -ne $stamp
+                })
+        }
     }
-
-    $zipPath = $Matches.path.Trim()
-    if (-not [IO.Path]::IsPathRooted($zipPath)) {
-        $zipPath = Join-Path $root $zipPath
+    if ($zipCandidates.Count -eq 0) {
+        throw 'larp.exe completed, but did not create a new or changed diagnostic archive.'
     }
-    if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
-        throw "larp.exe reported an archive that does not exist: $zipPath"
-    }
-    $zip = Get-Item -LiteralPath $zipPath
+    $zip = $zipCandidates | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
 
     $script:report = New-Object 'System.Collections.Generic.List[string]'
     Add-ReportLine 'Larp diagnostic report'
