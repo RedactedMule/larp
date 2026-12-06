@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import tempfile
@@ -64,8 +65,44 @@ class FrameTests(unittest.TestCase):
         ])
         self.assertEqual(frame_report.summarize(rows)["end"], rows[-1]["utc"])
 
+    def test_real_line_shape_keeps_interval_stats_not_jitter(self):
+        lines = [
+            "2026-01-01T00:00:00.123456Z  INFO larp_gpu::host: times between presents over 300 frames: "
+            "shortest 8.0 ms, median 16.6, 95th percentile 20.1, 99th 25.0, longest 40.0; "
+            "change from one to the next: median 1.0 ms, 95th percentile 2.0, largest 3.0",
+            "2026-01-01T00:00:00.123456Z  INFO larp_gpu::host: 60.0 fps, 16.7 ms/frame "
+            "(10.0 ms preparing: copies 1.0 ms 2.0 MB; 3.0 ms on the GPU; 0.5 ms copying back 0.1 MB), "
+            "120 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), "
+            "0 indirect executions; the card about 87% busy",
+        ]
+        rows = list(frame_report.windows(lines))
+        self.assertEqual((rows[0]["p50"], rows[0]["p95"], rows[0]["worst"]), (16.6, 20.1, 40.0))
+        self.assertEqual((rows[0]["ms"], rows[0]["prep"], rows[0]["draws"]), (16.7, 10.0, 120.0))
+
+    def test_cli_writes_csv_json_and_refuses_reuse(self):
+        lines = [
+            "2026-01-01T00:00:00Z times between presents over 2 frames: median 1, 95th percentile 2, longest 2",
+            "20 fps, 50 ms/frame, 12 draws/frame; dropped per frame: 0",
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "run.log"
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            cmd = [sys.executable, frame_report.__file__, log,
+                   "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", Path(folder) / "sample.v2"]
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            written = json.loads((Path(folder) / "sample.v2.json").read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(result.stdout), written)
+            self.assertEqual(written["frames"], 2)
+            header = (Path(folder) / "sample.v2.csv").read_text(encoding="utf-8").splitlines()[0]
+            self.assertEqual(header, "utc,frames,p50,p95,worst,ms,prep,draws,dropped")
+            again = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(again.returncode, 2)
+            self.assertIn("new output name", again.stderr)
+
     def test_reject_bad_log_timestamp(self):
-        for stamp in ["2026-01-01T00:00:00", "bad", "2026-01-01T00:00:00+03:60"]:
+        for stamp in ["2026-01-01T00:00:00", "bad", "2026-01-01T00:00:00+03:60",
+                      "2026-01-01T00:00:00.1234567Z", "2026-01-01T00:00:00+24:00"]:
             line = stamp + " times between presents over 2 frames: median 1, 95th percentile 2, longest 2"
             with self.subTest(stamp=stamp), self.assertRaisesRegex(ValueError, "line 1"):
                 list(frame_report.windows([line]))

@@ -91,6 +91,9 @@ def summarize(rows):
             return None
         return round(sum(x * w for x, w in pairs) / sum(w for _, w in pairs), 3)
 
+    # The frame line averages only the last second of each ~5 s report, so
+    # weighting its ms by the report's present count is an approximation
+    # when the rate changes within a report.
     metrics = {k: average(k) for k in (*HOST, *CARD)}
     return dict(
         start=rows[0]["utc"],
@@ -123,13 +126,15 @@ if __name__ == "__main__":
     if not rows:
         parser.error("No complete windows in this UTC range")
     result = summarize(rows)
-    if any(args.output.with_suffix(ext).exists() for ext in (".csv", ".json")):
+    # Append to the stem as given: with_suffix would eat a dot in "sample.v2".
+    outputs = {ext: args.output.parent / (args.output.name + ext) for ext in (".csv", ".json")}
+    if any(path.exists() for path in outputs.values()):
         parser.error("Choose a new output name")
-    with args.output.with_suffix(".csv").open("x", newline="", encoding="utf-8") as dest:
+    with outputs[".csv"].open("x", newline="", encoding="utf-8") as dest:
         writer = csv.DictWriter(dest, fieldnames=list(dict.fromkeys(k for r in rows for k in r)))
         writer.writeheader()
         writer.writerows(rows)
     out = json.dumps(result, indent=2)
-    with args.output.with_suffix(".json").open("x", encoding="utf-8") as dest:
+    with outputs[".json"].open("x", encoding="utf-8") as dest:
         dest.write(out + "\n")
     print(out)
