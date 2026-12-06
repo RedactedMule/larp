@@ -2,7 +2,7 @@
 """Reads the A/B phases a run logged (LARP_AB, see crates/larp-gpu/src/ab.rs) and
 says what each flag gained.
 
-Usage: python3 -I tools/ab.py LOG [MIN_DRAWS_A_FRAME]
+Usage: python -I tools/ab.py LOG [MIN_DRAWS_A_FRAME]
 
 Each phase "bits B" is paired with the phase of the same cycle whose bits differ
 by that flag only (the one next to it, a few seconds away, in the same scene).
@@ -31,8 +31,18 @@ LINE = re.compile(
 
 
 def read(path):
+    """Reads a log however the launcher wrote it: the Windows launchers'
+    UTF-16 with a BOM, UTF-8 with or without one, or plain 8-bit text."""
+    with open(path, "rb") as probe:
+        head = probe.read(3)
+    if head.startswith(b"\xff\xfe") or head.startswith(b"\xfe\xff"):
+        encoding = "utf-16"
+    elif head.startswith(b"\xef\xbb\xbf"):
+        encoding = "utf-8-sig"
+    else:
+        encoding = "utf-8"
     phases = {}
-    with open(path, errors="replace") as log:
+    with open(path, encoding=encoding, errors="replace") as log:
         for raw in log:
             if "A/B test: phase" not in raw:
                 continue
@@ -62,6 +72,9 @@ def interval(ratios, rng):
 
 
 def main():
+    if len(sys.argv) < 2:
+        print("usage: python -I tools/ab.py LOG [MIN_DRAWS_A_FRAME]", file=sys.stderr)
+        return 2
     path = sys.argv[1]
     least = float(sys.argv[2]) if len(sys.argv) > 2 else 0
     phases = read(path)
@@ -92,20 +105,31 @@ def main():
         median = statistics.median(image)
         low, high = interval(image, rng)
         faster = sum(1 for x in image if x < 1)
-        print(
-            "%-28s %3d pairs; frames a second %+.1f %% (95 %% interval %+.1f to %+.1f %%); on faster in %d of %d, sign test p = %.4f"
-            % (name, len(image), (1 / median - 1) * 100, (1 / high - 1) * 100, (1 / low - 1) * 100,
-               faster, len(image), sign_test(len(image), faster))
-        )
+        slower = sum(1 for x in image if x > 1)
+        decided = faster + slower
+        if decided:
+            print(
+                "%-28s %3d pairs; frames a second %+.3f %% (95 %% interval %+.3f to %+.3f %%); on faster in %d of %d, sign test p = %.4f"
+                % (name, len(image), (1 / median - 1) * 100, (1 / high - 1) * 100, (1 / low - 1) * 100,
+                   faster, decided, sign_test(decided, faster))
+            )
+        else:
+            print("%-28s %3d pairs; frames a second all tied" % (name, len(image)))
         if len(cpu) >= 5:
             low, high = interval(cpu, rng)
             lower = sum(1 for x in cpu if x < 1)
-            print(
-                "%-28s     CPU a frame %+.1f %% (95 %% interval %+.1f to %+.1f %%); on uses less in %d of %d, sign test p = %.4f"
-                % ("", (statistics.median(cpu) - 1) * 100, (low - 1) * 100, (high - 1) * 100,
-                   lower, len(cpu), sign_test(len(cpu), lower))
-            )
+            higher = sum(1 for x in cpu if x > 1)
+            decided = lower + higher
+            if decided:
+                print(
+                    "%-28s     CPU a frame %+.3f %% (95 %% interval %+.3f to %+.3f %%); on uses less in %d of %d, sign test p = %.4f"
+                    % ("", (statistics.median(cpu) - 1) * 100, (low - 1) * 100, (high - 1) * 100,
+                       lower, decided, sign_test(decided, lower))
+                )
+            else:
+                print("%-28s     CPU a frame all tied" % "")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
