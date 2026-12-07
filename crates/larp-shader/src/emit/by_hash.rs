@@ -363,19 +363,100 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
+        // Off by default (LARP_CLASSIFIER_UINT turns it back on): with it on the
         // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
-        uint_buffer: (classifier_uint()
-            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
-            .then_some((4, 480)),
+        uint_buffer: classifier_uint_for(classifier_uint(), h).then_some((4, 480)),
     }
 }
 
-/// Whether the classifiers' packed tile flags are typed R32_UINT
-/// (`LARP_CLASSIFIER_UINT`): off unless asked, see [`lowering_of`].
-fn classifier_uint() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_CLASSIFIER_UINT").is_some())
+/// Which of the classifier tile views are lowered as typed R32_UINT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClassifierUint {
+    Off,
+    /// `9991e29feaa26e3e`, the screen-space shadow classifier.
+    Shadow,
+    /// `67353810417f6c19`, `4e9b58cc637d9272`, the cascade passes.
+    Cascade,
+    All,
+}
+
+/// `LARP_CLASSIFIER_UINT`: off unless asked. `shadow` and `cascade` are for the
+/// A/B that tells which group breaks shadows on a given card.
+fn classifier_uint() -> ClassifierUint {
+    static ON: std::sync::OnceLock<ClassifierUint> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| classifier_uint_value(std::env::var_os("LARP_CLASSIFIER_UINT").as_deref()))
+}
+
+fn classifier_uint_value(value: Option<&std::ffi::OsStr>) -> ClassifierUint {
+    let Some(value) = value else {
+        return ClassifierUint::Off;
+    };
+    match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" | "false" | "no" => ClassifierUint::Off,
+        "shadow" | "classifier" | "classifiers" => ClassifierUint::Shadow,
+        "cascade" | "cascades" => ClassifierUint::Cascade,
+        "1" | "on" | "true" | "yes" | "all" => ClassifierUint::All,
+        _ => ClassifierUint::All,
+    }
+}
+
+fn classifier_uint_for(mode: ClassifierUint, h: u64) -> bool {
+    match mode {
+        ClassifierUint::Off => false,
+        ClassifierUint::Shadow => h == 0x9991e29feaa26e3e,
+        ClassifierUint::Cascade => matches!(h, 0x67353810417f6c19 | 0x4e9b58cc637d9272),
+        ClassifierUint::All => matches!(
+            h,
+            0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272
+        ),
+    }
+}
+
+#[cfg(test)]
+mod classifier_uint_tests {
+    use super::{ClassifierUint, classifier_uint_for, classifier_uint_value};
+    use std::ffi::OsStr;
+
+    const SHADOW: u64 = 0x9991e29feaa26e3e;
+    const CASCADE: [u64; 2] = [0x67353810417f6c19, 0x4e9b58cc637d9272];
+
+    fn mode(value: &str) -> ClassifierUint {
+        classifier_uint_value(Some(OsStr::new(value)))
+    }
+
+    #[test]
+    fn off_words_and_unset_are_off() {
+        assert_eq!(classifier_uint_value(None), ClassifierUint::Off);
+        for value in ["", "0", "off", "OFF", "false", "No", " 0 ", "0\r"] {
+            assert_eq!(mode(value), ClassifierUint::Off, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn shadow_and_cascade_modes_pick_their_own_views() {
+        assert_eq!(mode("shadow"), ClassifierUint::Shadow);
+        assert_eq!(mode("CASCADE"), ClassifierUint::Cascade);
+        assert_eq!(mode("all"), ClassifierUint::All);
+        assert_eq!(mode("1"), ClassifierUint::All);
+        assert_eq!(mode("garbage"), ClassifierUint::All);
+    }
+
+    #[test]
+    fn each_mode_enables_only_its_hashes() {
+        assert!(!classifier_uint_for(ClassifierUint::Off, SHADOW));
+        assert!(classifier_uint_for(ClassifierUint::Shadow, SHADOW));
+        for h in CASCADE {
+            assert!(!classifier_uint_for(ClassifierUint::Shadow, h));
+        }
+        for h in CASCADE {
+            assert!(classifier_uint_for(ClassifierUint::Cascade, h));
+        }
+        assert!(!classifier_uint_for(ClassifierUint::Cascade, SHADOW));
+        assert!(classifier_uint_for(ClassifierUint::All, SHADOW));
+        for h in CASCADE {
+            assert!(classifier_uint_for(ClassifierUint::All, h));
+        }
+    }
 }
 
 thread_local! {
