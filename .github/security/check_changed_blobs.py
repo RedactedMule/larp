@@ -9,7 +9,8 @@ request is a synthetic merge commit). A path is rejected when:
   * its extension is executable/object/archive-like, or
   * its leading bytes match a known executable/archive signature, or
   * it is a Git LFS pointer, or
-  * it contains NUL bytes without being UTF-16 text (i.e. it is opaque).
+  * it contains NUL bytes anywhere in the blob (i.e. it is opaque). A real
+    UTF-16 file must be allowlisted by digest; a BOM does not exempt it.
 
 A specific path can be permitted by adding its SHA-256 and path to
 .github/security/allowed_blobs.txt (or the file named by BLOB_ALLOWLIST).
@@ -45,6 +46,10 @@ FORBIDDEN_SUFFIXES = (
 # the ISO 9660 magic is at 0x8001, so 32 KiB covers all of them.
 SAMPLE_BYTES = 32 * 1024
 LFS_POINTER = b"version https://git-lfs.github.com/spec/v1"
+# Scan the complete blob for NUL bytes up to this bound. The largest tracked
+# text shader is about 3 MiB, so a 1 MiB cap would reject legitimate edits;
+# above this bound the changed path must be allowlisted by digest.
+MAX_SCAN_BYTES = 8 * 1024 * 1024
 
 
 def run_git(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess:
@@ -116,6 +121,16 @@ def read_blob(rev: str, path: str) -> bytes | None:
     return proc.stdout
 
 
+def blob_size(rev: str, path: str) -> int | None:
+    proc = run_git(["cat-file", "-s", f"{rev}:{path}"], check=False)
+    if proc.returncode != 0:
+        return None
+    try:
+        return int(proc.stdout.strip())
+    except ValueError:
+        return None
+
+
 def forbidden_suffix(path: str) -> str | None:
     low = path.lower()
     for suffix in FORBIDDEN_SUFFIXES:
@@ -124,8 +139,8 @@ def forbidden_suffix(path: str) -> str | None:
     return None
 
 
-def classify(data: bytes) -> str | None:
-    """Return a human-readable kind for a known executable/archive signature."""
+def _classify_at(data: bytes) -> str | None:
+    """Return a kind for a known signature at the start of ``data``."""
     if data.startswith(b"MZ"):
         # Require a PE header so a text file that happens to start with "MZ"
         # (e.g. "MZ is a prefix...") is not rejected.
@@ -171,6 +186,16 @@ def classify(data: bytes) -> str | None:
     return None
 
 
+def classify(data: bytes) -> str | None:
+    """Check the blob start and, after a UTF-16 BOM, the bytes that follow it."""
+    kind = _classify_at(data)
+    if kind:
+        return kind
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return _classify_at(data[2:])
+    return None
+
+
 def load_allowlist(path: Path) -> dict[str, set[str]]:
     allowed: dict[str, set[str]] = {}
     if not path.exists():
@@ -193,16 +218,16 @@ def load_allowlist(path: Path) -> dict[str, set[str]]:
     return allowed
 
 
-def describe(path: str, data: bytes) -> str | None:
+def describe(path: str, prefix: bytes, full: bytes) -> str | None:
     suffix = forbidden_suffix(path)
     if suffix:
         return f"forbidden {suffix} file"
-    if data.startswith(LFS_POINTER):
+    if prefix.startswith(LFS_POINTER):
         return "Git LFS pointer (content is not in the repository)"
-    kind = classify(data)
+    kind = classify(prefix)
     if kind:
         return f"{kind} content"
-    if b"\x00" in data and not data.startswith((b"\xff\xfe", b"\xfe\xff")):
+    if b"\x00" in full:
         return "opaque binary content (NUL bytes)"
     return None
 
@@ -225,11 +250,6 @@ def main() -> int:
     permitted: list[str] = []
 
     for path in paths:
-        data = read_blob_prefix(head, path, SAMPLE_BYTES)
-        if data is None:
-            errors.append(f"::error file={path}::changed path is not a readable blob (submodule or gitlink)")
-            continue
-
         hashes = allowlist.get(path)
         if hashes:
             full = read_blob(head, path)
@@ -246,7 +266,33 @@ def main() -> int:
             )
             continue
 
-        reason = describe(path, data)
+        suffix = forbidden_suffix(path)
+        if suffix:
+            errors.append(f"::error file={path}::forbidden {suffix} file")
+            continue
+
+        prefix = read_blob_prefix(head, path, SAMPLE_BYTES)
+        if prefix is None:
+            errors.append(f"::error file={path}::changed path is not a readable blob (submodule or gitlink)")
+            continue
+
+        size = blob_size(head, path)
+        if size is None:
+            errors.append(f"::error file={path}::changed path is not a readable blob (submodule or gitlink)")
+            continue
+        if size > MAX_SCAN_BYTES:
+            errors.append(
+                f"::error file={path}::blob is {size} bytes, over the {MAX_SCAN_BYTES}-byte scan limit; "
+                "add a reviewed path + sha256 exception"
+            )
+            continue
+
+        full = read_blob(head, path)
+        if full is None:
+            errors.append(f"::error file={path}::changed path could not be read")
+            continue
+
+        reason = describe(path, prefix, full)
         if reason:
             errors.append(f"::error file={path}::{reason}")
 

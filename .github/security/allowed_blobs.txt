@@ -9,3 +9,7 @@
 #
 # Example (spaces in the path are allowed):
 # 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  assets/table.dat
+
+# Tracked BCPack lookup table; binary by design and referenced by
+# #3784/#4604/#1881. Reviewed at 0d7bfe4b.
+1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b  crates/larp-formats/src/bcpack-tables.bin

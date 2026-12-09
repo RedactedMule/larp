@@ -122,6 +122,23 @@ class BlobGuardTest(unittest.TestCase):
         head = self.commit({"assets/unknown.blob": b"\x01\x02\x03\x00\x04"})
         self.assert_rejected(self.run_guard(head), "opaque binary")
 
+    def test_nul_after_prefix_rejected(self) -> None:
+        # The signature prefix is 32 KiB; the opaque check must cover the rest.
+        head = self.commit({"docs/tail.txt": b"A" * 40960 + b"\x00" + b"tail"})
+        self.assert_rejected(self.run_guard(head), "opaque binary")
+
+    def test_zip_after_prefix_rejected(self) -> None:
+        head = self.commit({"assets/tail.dat": b"A" * 40960 + b"PK\x03\x04" + b"\x00" * 32})
+        self.assert_rejected(self.run_guard(head), "opaque binary")
+
+    def test_bom_then_zip_rejected(self) -> None:
+        head = self.commit({"docs/bom.txt": b"\xff\xfe" + b"PK\x03\x04" + b"\x00" * 32})
+        self.assert_rejected(self.run_guard(head), "ZIP archive")
+
+    def test_bom_then_pe_rejected(self) -> None:
+        head = self.commit({"docs/bom-pe.txt": b"\xff\xfe" + pe_bytes()})
+        self.assert_rejected(self.run_guard(head), "PE executable")
+
     def test_deleted_binary_passes(self) -> None:
         self.base = self.commit({"old.dll": pe_bytes()})
         head = self.commit({}, delete=("old.dll",))
