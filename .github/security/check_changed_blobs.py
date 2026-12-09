@@ -12,10 +12,12 @@ request is a synthetic merge commit). A path is rejected when:
   * it contains NUL bytes anywhere in the blob (i.e. it is opaque). A real
     UTF-16 file must be allowlisted by digest; a BOM does not exempt it.
 
-A specific path can be permitted by adding its SHA-256 and path to
+A data file can be permitted by adding its SHA-256 and path to
 .github/security/allowed_blobs.txt (or the file named by BLOB_ALLOWLIST).
 A path in the allowlist is accepted only when the digest matches, so a later
-edit to that file is caught instead of silently trusted.
+edit to that file is caught instead of silently trusted. Executable, library
+and archive extensions cannot be allowlisted; the allowlist is only for opaque
+data files that a build genuinely needs.
 
 This is a tripwire, not a malware scanner. It cannot prove a text change is
 benign; it only makes "binary with a harmless extension" and "prebuilt archive
@@ -42,13 +44,10 @@ FORBIDDEN_SUFFIXES = (
     ".wasm",
 )
 
-# Read enough for the signatures below; the PE e_lfanew header is at 0x3C and
-# the ISO 9660 magic is at 0x8001, so 32 KiB covers all of them.
-SAMPLE_BYTES = 32 * 1024
 LFS_POINTER = b"version https://git-lfs.github.com/spec/v1"
-# Scan the complete blob for NUL bytes up to this bound. The largest tracked
-# text shader is about 3 MiB, so a 1 MiB cap would reject legitimate edits;
-# above this bound the changed path must be allowlisted by digest.
+# Read the complete blob up to this bound. The largest tracked text shader is
+# about 3 MiB, so a 1 MiB cap would reject legitimate edits; above this bound
+# the changed path must be allowlisted by digest.
 MAX_SCAN_BYTES = 8 * 1024 * 1024
 
 
@@ -76,7 +75,8 @@ def resolve_commit(ref: str) -> str:
 def merge_base(base: str, head: str) -> str:
     proc = run_git(["merge-base", base, head], check=False)
     if proc.returncode != 0:
-        return base
+        # Falling back to `base` would silently compare two unrelated trees.
+        raise SystemExit(f"cannot find a merge base between {base} and {head}")
     return proc.stdout.decode("ascii").strip()
 
 
@@ -93,25 +93,26 @@ def changed_paths(base: str, head: str) -> list[str]:
     return [p for p in proc.stdout.decode("utf-8", "surrogateescape").split("\0") if p]
 
 
-def read_blob_prefix(rev: str, path: str, limit: int) -> bytes | None:
-    """Return at most `limit` bytes of rev:path, or None if it is not a blob."""
-    proc = subprocess.Popen(
-        ["git", "cat-file", "blob", f"{rev}:{path}"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
+def object_mode(rev: str, path: str) -> str | None:
+    """Return the Git tree mode for rev:path, or None when it is not present."""
+    proc = run_git(["ls-tree", "-z", rev, "--", path], check=False)
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    entry = proc.stdout.split(b"\0", 1)[0]
+    meta = entry.split(b"\t", 1)[0].split()
+    if len(meta) < 2:
+        return None
+    return meta[0].decode("ascii")
+
+
+def object_size(rev: str, path: str) -> int | None:
+    proc = run_git(["cat-file", "-s", f"{rev}:{path}"], check=False)
+    if proc.returncode != 0:
+        return None
     try:
-        data = proc.stdout.read(limit) if proc.stdout else b""
-    finally:
-        assert proc.stdout is not None
-        proc.stdout.close()
-        proc.terminate()
-        proc.wait()
-    if data:
-        return data
-    # An empty result is a valid empty blob only when cat-file itself succeeded;
-    # otherwise the revision is a gitlink or otherwise not a blob.
-    return b"" if proc.returncode == 0 else None
+        return int(proc.stdout.strip())
+    except ValueError:
+        return None
 
 
 def read_blob(rev: str, path: str) -> bytes | None:
@@ -121,14 +122,27 @@ def read_blob(rev: str, path: str) -> bytes | None:
     return proc.stdout
 
 
-def blob_size(rev: str, path: str) -> int | None:
-    proc = run_git(["cat-file", "-s", f"{rev}:{path}"], check=False)
+def sha256_blob(rev: str, path: str) -> str | None:
+    """Hash a blob without assuming it fits in memory."""
+    proc = subprocess.Popen(
+        ["git", "cat-file", "blob", f"{rev}:{path}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    digest = hashlib.sha256()
+    try:
+        while True:
+            chunk = proc.stdout.read(1024 * 1024) if proc.stdout else b""
+            if not chunk:
+                break
+            digest.update(chunk)
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        proc.wait()
     if proc.returncode != 0:
         return None
-    try:
-        return int(proc.stdout.strip())
-    except ValueError:
-        return None
+    return digest.hexdigest()
 
 
 def forbidden_suffix(path: str) -> str | None:
@@ -206,28 +220,39 @@ def load_allowlist(path: Path) -> dict[str, set[str]]:
             continue
         parts = line.split(None, 1)
         if len(parts) != 2 or len(parts[0]) != 64:
-            print(f"::warning file={path}::ignoring malformed allowlist line")
+            print(annotation("warning", str(path), "ignoring malformed allowlist line"))
             continue
         digest, rel = parts
         try:
             int(digest, 16)
         except ValueError:
-            print(f"::warning file={path}::ignoring non-hex allowlist digest")
+            print(annotation("warning", str(path), "ignoring non-hex allowlist digest"))
             continue
         allowed.setdefault(rel.strip(), set()).add(digest.lower())
     return allowed
 
 
-def describe(path: str, prefix: bytes, full: bytes) -> str | None:
+def _escape(value: str, *, property_value: bool = False) -> str:
+    value = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    if property_value:
+        value = value.replace(":", "%3A").replace(",", "%2C")
+    return value
+
+
+def annotation(level: str, path: str, message: str) -> str:
+    return f"::{level} file={_escape(path, property_value=True)}::{_escape(message)}"
+
+
+def describe(path: str, data: bytes) -> str | None:
     suffix = forbidden_suffix(path)
     if suffix:
         return f"forbidden {suffix} file"
-    if prefix.startswith(LFS_POINTER):
+    if data.startswith(LFS_POINTER):
         return "Git LFS pointer (content is not in the repository)"
-    kind = classify(prefix)
+    kind = classify(data)
     if kind:
         return f"{kind} content"
-    if b"\x00" in full:
+    if b"\x00" in data:
         return "opaque binary content (NUL bytes)"
     return None
 
@@ -250,51 +275,68 @@ def main() -> int:
     permitted: list[str] = []
 
     for path in paths:
+        # An allowlisted executable, library or archive is still rejected: the
+        # exception is for opaque data, not for shipping code.
+        suffix = forbidden_suffix(path)
+        if suffix:
+            errors.append(annotation("error", path, f"forbidden {suffix} file"))
+            continue
+
+        mode = object_mode(head, path)
+        if mode is None:
+            errors.append(annotation("error", path, "changed path is not present in the reviewed tree"))
+            continue
+        if mode == "120000":
+            errors.append(annotation("error", path, "symlink requires explicit review"))
+            continue
+        if mode == "160000":
+            errors.append(annotation("error", path, "submodule or gitlink requires explicit review"))
+            continue
+        if mode not in ("100644", "100755"):
+            errors.append(annotation("error", path, f"unexpected Git mode {mode}"))
+            continue
+
         hashes = allowlist.get(path)
         if hashes:
-            full = read_blob(head, path)
-            if full is None:
-                errors.append(f"::error file={path}::allowlisted path could not be read")
+            digest = sha256_blob(head, path)
+            if digest is None:
+                errors.append(annotation("error", path, "allowlisted path could not be read"))
                 continue
-            digest = hashlib.sha256(full).hexdigest()
             if digest in hashes:
                 permitted.append(path)
                 continue
             errors.append(
-                f"::error file={path}::allowlisted path changed (sha256 {digest}); "
-                "update the allowlist after review"
+                annotation(
+                    "error",
+                    path,
+                    f"allowlisted path changed (sha256 {digest}); update the allowlist after review",
+                )
             )
             continue
 
-        suffix = forbidden_suffix(path)
-        if suffix:
-            errors.append(f"::error file={path}::forbidden {suffix} file")
-            continue
-
-        prefix = read_blob_prefix(head, path, SAMPLE_BYTES)
-        if prefix is None:
-            errors.append(f"::error file={path}::changed path is not a readable blob (submodule or gitlink)")
-            continue
-
-        size = blob_size(head, path)
+        size = object_size(head, path)
         if size is None:
-            errors.append(f"::error file={path}::changed path is not a readable blob (submodule or gitlink)")
+            errors.append(annotation("error", path, "changed path is not a readable blob"))
             continue
         if size > MAX_SCAN_BYTES:
             errors.append(
-                f"::error file={path}::blob is {size} bytes, over the {MAX_SCAN_BYTES}-byte scan limit; "
-                "add a reviewed path + sha256 exception"
+                annotation(
+                    "error",
+                    path,
+                    f"blob is {size} bytes, over the {MAX_SCAN_BYTES}-byte scan limit; "
+                    "add a reviewed path + sha256 exception for opaque data",
+                )
             )
             continue
 
-        full = read_blob(head, path)
-        if full is None:
-            errors.append(f"::error file={path}::changed path could not be read")
+        data = read_blob(head, path)
+        if data is None:
+            errors.append(annotation("error", path, "changed path could not be read"))
             continue
 
-        reason = describe(path, prefix, full)
+        reason = describe(path, data)
         if reason:
-            errors.append(f"::error file={path}::{reason}")
+            errors.append(annotation("error", path, reason))
 
     for path in permitted:
         print(f"allowed by digest: {path}")

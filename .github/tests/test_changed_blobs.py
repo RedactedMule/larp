@@ -91,6 +91,26 @@ class BlobGuardTest(unittest.TestCase):
         )
         return hashlib.sha256(proc.stdout).hexdigest()
 
+    def commit_gitlink(self, rel: str) -> str:
+        sha = self.head()
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{sha},{rel}")
+        self.git("commit", "-q", "-m", "gitlink")
+        return self.head()
+
+    def commit_symlink(self, rel: str, target: str) -> str:
+        proc = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=self.repo,
+            input=target,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        blob = proc.stdout.strip()
+        self.git("update-index", "--add", "--cacheinfo", f"120000,{blob},{rel}")
+        self.git("commit", "-q", "-m", "symlink")
+        return self.head()
+
     def test_text_change_passes(self) -> None:
         head = self.commit({"crates/example/src/lib.rs": "pub fn f() {}\n"})
         result = self.run_guard(head)
@@ -138,6 +158,34 @@ class BlobGuardTest(unittest.TestCase):
     def test_bom_then_pe_rejected(self) -> None:
         head = self.commit({"docs/bom-pe.txt": b"\xff\xfe" + pe_bytes()})
         self.assert_rejected(self.run_guard(head), "PE executable")
+
+    def test_empty_file_passes(self) -> None:
+        head = self.commit({"docs/empty.txt": b""})
+        result = self.run_guard(head)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_iso_signature_rejected(self) -> None:
+        data = b"\x00" * 0x8001 + b"CD001" + b"\x00" * 10
+        head = self.commit({"docs/disc.txt": data})
+        self.assert_rejected(self.run_guard(head), "ISO 9660 image")
+
+    def test_gitlink_rejected(self) -> None:
+        head = self.commit_gitlink("vendor/sub")
+        self.assert_rejected(self.run_guard(head), "submodule or gitlink")
+
+    def test_symlink_rejected(self) -> None:
+        head = self.commit_symlink("docs/link.txt", "target")
+        self.assert_rejected(self.run_guard(head), "symlink requires explicit review")
+
+    def test_allowlisted_executable_rejected(self) -> None:
+        head = self.commit({"vendor/opus.lib": b"prebuilt"})
+        digest = self.blob_digest(head, "vendor/opus.lib")
+        self.allowlist.write_text(f"{digest}  vendor/opus.lib\n", encoding="utf-8")
+        self.assert_rejected(self.run_guard(head), "forbidden .lib")
+
+    def test_large_blob_requires_allowlist(self) -> None:
+        head = self.commit({"docs/large.txt": b"A" * (8 * 1024 * 1024 + 1)})
+        self.assert_rejected(self.run_guard(head), "scan limit")
 
     def test_deleted_binary_passes(self) -> None:
         self.base = self.commit({"old.dll": pe_bytes()})

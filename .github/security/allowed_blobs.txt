@@ -5,6 +5,8 @@
 #   - A path is allowed only while the digest matches. Editing the file fails
 #     the guard until a reviewer updates this list.
 #   - Keep the list empty unless a build genuinely cannot run without the file.
+#   - Executable, library and archive extensions cannot be allowlisted; this
+#     list is only for opaque data files a build genuinely needs.
 #   - The pull request must name the source, license and regeneration command.
 #
 # Example (spaces in the path are allowed):
