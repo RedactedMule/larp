@@ -16,10 +16,13 @@ Private vulnerability reporting is not enabled on this repository yet. To report
 privately:
 
 1. Contact a maintainer in the [Larpcity Fluxer](https://fluxer.gg/AIsq2bg7) and
-   ask for a private channel. Do not post the details in a public channel.
+   ask for a private channel. Do not post the details in a public channel. A
+   community invite is not a verified private endpoint: use it only to request a
+   contact, then verify that contact through the repository before sending
+   details.
 2. If you cannot reach a maintainer privately, open a minimal issue saying only
-   that you need a private security contact. A maintainer will follow up; do not
-   include the vulnerability details in that issue.
+   that you need a private security contact. Do not include the vulnerability
+   details in that issue; wait for a maintainer to confirm a private channel.
 
 Maintainers: enable **Settings → Code security and analysis → Private
 vulnerability reporting**, then replace this section with the private advisory
@@ -37,8 +40,9 @@ Never attach game files, saves, personal data, or a prebuilt binary. A minimal
 text patch or a link to one is preferred.
 
 Reports generated with AI assistance are welcome when the tool and the evidence
-are disclosed. A generated report without a reproduction or an affected line is
-a bug report, not a vulnerability.
+are disclosed. A report without a reproduction or an affected line is harder to
+triage and we may ask for more evidence; that does not by itself mean the issue
+is not a vulnerability.
 
 ## Scope
 
@@ -55,12 +59,19 @@ Official assets are the files attached to a release at
 [github.com/larpcity/larp/releases](https://github.com/larpcity/larp/releases).
 PR test artifacts are not releases and are not supported builds.
 
-Every release lists the SHA-256 of its zips and `bin\larp.exe` in its notes. See
-[Verifying a download](docs/releases.md#verifying-a-download) for the Windows and
-Linux commands. A matching hash proves the file is byte-identical to what the
-release notes describe; it does not prove the build is free of bugs or malware.
-Build attestations are not published yet; when they are, this document will show
-`gh attestation verify`.
+Release notes may list a SHA-256 for the archive, and GitHub shows a digest for
+each uploaded asset. Hash the downloaded **archive before extracting** it: the
+hash of the ZIP is not the hash of `bin\larp.exe` inside it. See
+[Verifying a download](docs/releases.md#verifying-a-download) for the PowerShell
+command; on Linux use `sha256sum the-file.zip`. A matching hash proves the file
+is byte-identical to the published asset; it does not prove the build is free of
+bugs or malware.
+
+GitHub may also publish a **release attestation** for an asset. `gh attestation
+verify <asset> --repo larpcity/larp` checks that the asset belongs to the named
+release; the release attestation does not establish a reproducible build or a
+particular builder. Build provenance is not established by the release
+attestation alone.
 
 For an unfamiliar build, use a disposable non-admin VM or Windows Sandbox without
 credentials or personal saves. Do not disable antivirus or add exclusions to run
@@ -82,6 +93,6 @@ If you see a suspicious post:
 
 ## Disclosure
 
-Maintainers aim to acknowledge a private report within a few days and to agree on
-a disclosure timeline after triage. Please give the project a chance to ship a fix
-before publishing details. This project does not advertise a bug bounty.
+If a maintainer agrees to a private channel, agree on a disclosure timeline
+before publishing details. Please give the project a chance to ship a fix. This
+project does not advertise a bug bounty.
