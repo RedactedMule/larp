@@ -34,21 +34,48 @@ def find_unpinned(name: str, text: str) -> list[str]:
     return problems
 
 
-def permission_scopes(text: str) -> list[str]:
-    """Return the scopes of the first workflow-level permissions block."""
-    scopes: list[str] = []
-    in_permissions = False
-    for line in text.splitlines():
-        if line.strip() == "permissions:":
-            in_permissions = True
+def permission_writes(text: str) -> list[str]:
+    """Return every write-capable scope in any permissions mapping.
+
+    Handles workflow-level and job-level blocks, inline comments, quoted values
+    and the ``permissions: write-all`` shorthand. An absent block returns [].
+    """
+    lines = text.splitlines()
+    block_key = re.compile(r"^(\s*)permissions:\s*(?:#.*)?$")
+    inline_key = re.compile(r"^(\s*)permissions:\s*([A-Za-z-]+)\s*(?:#.*)?$")
+    scope_line = re.compile(r"^(\s*)([A-Za-z0-9_-]+):\s*([^#\s]+)\s*(?:#.*)?$")
+    writes: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        inline = inline_key.match(line)
+        if inline and not block_key.match(line):
+            value = inline.group(2).strip("'\"")
+            if value == "write-all":
+                writes.append(f"{len(inline.group(1))}: permissions: {value}")
+            index += 1
             continue
-        if in_permissions:
-            if line and not line[0].isspace():
+
+        block = block_key.match(line)
+        if not block:
+            index += 1
+            continue
+
+        key_indent = len(block.group(1))
+        index += 1
+        while index < len(lines):
+            child = lines[index]
+            if not child.strip():
+                index += 1
+                continue
+            child_indent = len(child) - len(child.lstrip())
+            if child_indent <= key_indent:
                 break
-            stripped = line.strip()
-            if stripped:
-                scopes.append(stripped)
-    return scopes
+            scope = scope_line.match(child)
+            if scope and scope.group(3).strip("'\"") == "write":
+                writes.append(f"{child_indent}: {scope.group(2)}: write")
+            index += 1
+    return writes
 
 
 class WorkflowPinTest(unittest.TestCase):
@@ -59,16 +86,26 @@ class WorkflowPinTest(unittest.TestCase):
         self.assertEqual(problems, [], "\n".join(problems))
 
     def test_ci_pr_build_permissions_are_read_only(self) -> None:
-        scopes = permission_scopes((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
-        self.assertTrue(scopes, "ci.yml has no workflow-level permissions block")
-        writable = [scope for scope in scopes if scope.endswith(": write")]
-        self.assertEqual(writable, [], f"ci.yml grants write access: {writable}")
+        text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("permissions:", text, "ci.yml has no permissions block")
+        writes = permission_writes(text)
+        self.assertEqual(writes, [], f"ci.yml grants write access: {writes}")
 
     def test_permission_parser(self) -> None:
-        text = "permissions:\n  contents: read\n  issues: write\njobs:\n"
         self.assertEqual(
-            permission_scopes(text), ["contents: read", "issues: write"]
+            permission_writes("permissions:\n  contents: read\njobs:\n"), []
         )
+        self.assertTrue(
+            permission_writes("permissions:\n  contents: write # comment\n")
+        )
+        self.assertTrue(
+            permission_writes(
+                "jobs:\n  build:\n    permissions:\n      contents: write\n"
+            )
+        )
+        self.assertTrue(permission_writes("permissions: write-all\n"))
+        self.assertEqual(permission_writes("permissions: read-all\n"), [])
+        self.assertEqual(permission_writes("permissions: {}\n"), [])
 
     def test_detector(self) -> None:
         pinned = "a" * 40
