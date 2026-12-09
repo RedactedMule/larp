@@ -81,7 +81,10 @@ def permission_writes(text: str) -> list[str]:
 class WorkflowPinTest(unittest.TestCase):
     def test_external_actions_use_full_commit_shas(self) -> None:
         problems: list[str] = []
-        for path in sorted(WORKFLOWS.glob("*.yml")):
+        # Scan both workflow extensions: a future .yaml file must not bypass
+        # the pin check.
+        paths = sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")])
+        for path in paths:
             problems.extend(find_unpinned(path.name, path.read_text(encoding="utf-8")))
         self.assertEqual(problems, [], "\n".join(problems))
 
