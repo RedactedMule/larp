@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Black-box tests for .github/security/check_changed_blobs.py."""
+
+import hashlib
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "security" / "check_changed_blobs.py"
+
+
+def pe_bytes() -> bytes:
+    data = bytearray(0x80)
+    data[0:2] = b"MZ"
+    data[0x3C:0x40] = (0x40).to_bytes(4, "little")
+    data[0x40:0x44] = b"PE\0\0"
+    return bytes(data)
+
+
+class BlobGuardTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self._tmp.name)
+        self.git("init", "-q")
+        self.git("commit", "--allow-empty", "-q", "-m", "base")
+        self.base = self.head()
+        # Inside .git so it is never part of the tracked diff.
+        self.allowlist = self.repo / ".git" / "allowlist.txt"
+        self.allowlist.write_text("", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def git(self, *args: str) -> str:
+        proc = subprocess.run(
+            [
+                "git",
+                "-c", "user.name=Test",
+                "-c", "user.email=test@example.com",
+                "-c", "commit.gpgsign=false",
+                *args,
+            ],
+            cwd=self.repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout
+
+    def head(self) -> str:
+        return self.git("rev-parse", "HEAD").strip()
+
+    def commit(self, files: dict[str, bytes | str], delete: tuple[str, ...] = ()) -> str:
+        for rel, content in files.items():
+            path = self.repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content.encode() if isinstance(content, str) else content)
+        for rel in delete:
+            (self.repo / rel).unlink()
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
+        return self.head()
+
+    def run_guard(self, head: str, base: str | None = None) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        env["BASE_SHA"] = base or self.base
+        env["HEAD_SHA"] = head
+        env["BLOB_ALLOWLIST"] = str(self.allowlist)
+        return subprocess.run(
+            [sys.executable, str(SCRIPT)],
+            cwd=self.repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    def assert_rejected(self, result: subprocess.CompletedProcess, needle: str) -> None:
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn(needle, output)
+
+    def blob_digest(self, rev: str, rel: str) -> str:
+        proc = subprocess.run(
+            ["git", "cat-file", "blob", f"{rev}:{rel}"],
+            cwd=self.repo,
+            check=True,
+            capture_output=True,
+        )
+        return hashlib.sha256(proc.stdout).hexdigest()
+
+    def test_text_change_passes(self) -> None:
+        head = self.commit({"crates/example/src/lib.rs": "pub fn f() {}\n"})
+        result = self.run_guard(head)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("no forbidden blobs", result.stdout)
+
+    def test_dll_extension_rejected(self) -> None:
+        head = self.commit({"assets/plugin.dll": b"not actually a dll"})
+        self.assert_rejected(self.run_guard(head), "forbidden .dll")
+
+    def test_static_library_rejected(self) -> None:
+        # The #4646 case: a prebuilt .lib slipped through the old guard.
+        head = self.commit({"vendor/opus.lib": b"prebuilt"})
+        self.assert_rejected(self.run_guard(head), "forbidden .lib")
+
+    def test_pe_content_with_text_extension_rejected(self) -> None:
+        head = self.commit({"docs/notes.txt": pe_bytes()})
+        self.assert_rejected(self.run_guard(head), "PE executable")
+
+    def test_zip_content_rejected(self) -> None:
+        head = self.commit({"assets/data.dat": b"PK\x03\x04" + b"\x00" * 32})
+        self.assert_rejected(self.run_guard(head), "ZIP archive")
+
+    def test_ar_archive_content_rejected(self) -> None:
+        head = self.commit({"vendor/table.bin": b"!<arch>\n" + b"\x00" * 32})
+        self.assert_rejected(self.run_guard(head), "ar archive")
+
+    def test_opaque_nul_content_rejected(self) -> None:
+        head = self.commit({"assets/unknown.blob": b"\x01\x02\x03\x00\x04"})
+        self.assert_rejected(self.run_guard(head), "opaque binary")
+
+    def test_deleted_binary_passes(self) -> None:
+        self.base = self.commit({"old.dll": pe_bytes()})
+        head = self.commit({}, delete=("old.dll",))
+        result = self.run_guard(head)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_rename_to_text_extension_rejected(self) -> None:
+        self.base = self.commit({"bin/tool.exe": pe_bytes()})
+        (self.repo / "bin" / "tool.exe").rename(self.repo / "bin" / "tool.txt")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "rename")
+        self.assert_rejected(self.run_guard(self.head()), "PE executable")
+
+    def test_allowlisted_digest_passes(self) -> None:
+        head = self.commit({"assets/table.dat": b"\x00\x01\x02"})
+        digest = self.blob_digest(head, "assets/table.dat")
+        self.allowlist.write_text(f"{digest}  assets/table.dat\n", encoding="utf-8")
+        result = self.run_guard(head)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("allowed by digest: assets/table.dat", result.stdout)
+
+    def test_allowlisted_path_with_wrong_digest_rejected(self) -> None:
+        head = self.commit({"assets/table.dat": b"\x00\x01\x02"})
+        digest = "0" * 64
+        self.allowlist.write_text(f"{digest}  assets/table.dat\n", encoding="utf-8")
+        self.assert_rejected(self.run_guard(head), "allowlisted path changed")
+
+    def test_missing_revisions_fail(self) -> None:
+        env = os.environ.copy()
+        env.pop("BASE_SHA", None)
+        env.pop("HEAD_SHA", None)
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT)],
+            cwd=self.repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assert_rejected(result, "BASE_SHA and HEAD_SHA are required")
+
+
+if __name__ == "__main__":
+    unittest.main()

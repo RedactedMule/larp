@@ -40,6 +40,6 @@
 ## PR Quality & Hygiene Checklist
 - [ ] Focused on **one** clear fix or feature (no unrelated refactors, mega-PR bundles, or unreviewed AI dumps)
 - [ ] Every changed line reviewed by the author; no duplicate dependencies or broken `locales/*.json`
-- [ ] No binary files (`.exe`, `.dll`, `.pdb`), copyrighted game assets, dumps, or third-party repack links
+- [ ] No binary files (`.exe`, `.dll`, `.pdb`, `.lib`, `.a`, `.o`), archives, or opaque blobs; no copyrighted game assets, dumps, or third-party repack links; the changed-blob guard passes (or a reviewed `path + sha256` exception is in `.github/security/allowed_blobs.txt`)
 - [ ] Any `linux/*.sh` / `linux/*.env` edits use pure **LF** line endings
 - [ ] Preserves native Windows PSO blob scoping in `crates/larp-gpu/src/pipeline/blobs.rs` (PR #376)

@@ -1,0 +1,11 @@
+# Reviewed non-text blobs that are allowed in the repository.
+#
+# Format: <sha256>  <path>
+#   - The digest is of the exact Git blob, i.e. `git cat-file blob HEAD:<path> | sha256sum`.
+#   - A path is allowed only while the digest matches. Editing the file fails
+#     the guard until a reviewer updates this list.
+#   - Keep the list empty unless a build genuinely cannot run without the file.
+#   - The pull request must name the source, license and regeneration command.
+#
+# Example (spaces in the path are allowed):
+# 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  assets/table.dat

@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Reject executable, library, archive and otherwise opaque blobs in a change.
+
+The guard reads BASE_SHA and HEAD_SHA from the environment, lists the paths that
+were added, copied, modified or type-changed between the merge base and HEAD,
+and inspects each path's *Git blob* (never the working tree, which on a pull
+request is a synthetic merge commit). A path is rejected when:
+
+  * its extension is executable/object/archive-like, or
+  * its leading bytes match a known executable/archive signature, or
+  * it is a Git LFS pointer, or
+  * it contains NUL bytes without being UTF-16 text (i.e. it is opaque).
+
+A specific path can be permitted by adding its SHA-256 and path to
+.github/security/allowed_blobs.txt (or the file named by BLOB_ALLOWLIST).
+A path in the allowlist is accepted only when the digest matches, so a later
+edit to that file is caught instead of silently trusted.
+
+This is a tripwire, not a malware scanner. It cannot prove a text change is
+benign; it only makes "binary with a harmless extension" and "prebuilt archive
+in a PR" fail loudly.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+# Extensions that are executable, object code, installers, or archives. The
+# check is case-insensitive and uses the end of the path, so ".tar.gz" is
+# covered by ".gz". Keep this list in sync with the tests.
+FORBIDDEN_SUFFIXES = (
+    ".exe", ".dll", ".pdb", ".so", ".dylib", ".sys", ".scr", ".msi", ".cab",
+    ".hta", ".vbs", ".com", ".pif", ".lnk", ".jar", ".zip", ".7z", ".rar",
+    ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".iso", ".xvd", ".img",
+    ".vhd", ".vhdx", ".lib", ".a", ".o", ".obj", ".class", ".pyc", ".pyo",
+    ".whl", ".nupkg", ".deb", ".rpm", ".apk", ".dmg", ".msix", ".appx",
+    ".wasm",
+)
+
+# Read enough for the signatures below; the PE e_lfanew header is at 0x3C and
+# the ISO 9660 magic is at 0x8001, so 32 KiB covers all of them.
+SAMPLE_BYTES = 32 * 1024
+LFS_POINTER = b"version https://git-lfs.github.com/spec/v1"
+
+
+def run_git(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args],
+        check=check,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def resolve_commit(ref: str) -> str:
+    """Resolve a revision to a full commit id, rejecting option-looking input."""
+    if not ref or ref.startswith("-"):
+        raise SystemExit(f"invalid revision: {ref!r}")
+    proc = run_git(["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"], check=False)
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"cannot resolve {ref!r}: {proc.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    return proc.stdout.decode("ascii").strip()
+
+
+def merge_base(base: str, head: str) -> str:
+    proc = run_git(["merge-base", base, head], check=False)
+    if proc.returncode != 0:
+        return base
+    return proc.stdout.decode("ascii").strip()
+
+
+def changed_paths(base: str, head: str) -> list[str]:
+    # --no-renames turns a rename into an add+delete pair so the new path is
+    # inspected; deleted paths are intentionally ignored.
+    proc = run_git(
+        [
+            "-c", "core.quotepath=false",
+            "diff", "--name-only", "-z", "--no-renames",
+            "--diff-filter=ACMT", base, head, "--",
+        ]
+    )
+    return [p for p in proc.stdout.decode("utf-8", "surrogateescape").split("\0") if p]
+
+
+def read_blob_prefix(rev: str, path: str, limit: int) -> bytes | None:
+    """Return at most `limit` bytes of rev:path, or None if it is not a blob."""
+    proc = subprocess.Popen(
+        ["git", "cat-file", "blob", f"{rev}:{path}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        data = proc.stdout.read(limit) if proc.stdout else b""
+    finally:
+        assert proc.stdout is not None
+        proc.stdout.close()
+        proc.terminate()
+        proc.wait()
+    if data:
+        return data
+    # An empty result is a valid empty blob only when cat-file itself succeeded;
+    # otherwise the revision is a gitlink or otherwise not a blob.
+    return b"" if proc.returncode == 0 else None
+
+
+def read_blob(rev: str, path: str) -> bytes | None:
+    proc = run_git(["cat-file", "blob", f"{rev}:{path}"], check=False)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def forbidden_suffix(path: str) -> str | None:
+    low = path.lower()
+    for suffix in FORBIDDEN_SUFFIXES:
+        if low.endswith(suffix):
+            return suffix
+    return None
+
+
+def classify(data: bytes) -> str | None:
+    """Return a human-readable kind for a known executable/archive signature."""
+    if data.startswith(b"MZ"):
+        # Require a PE header so a text file that happens to start with "MZ"
+        # (e.g. "MZ is a prefix...") is not rejected.
+        if len(data) >= 0x40:
+            e_lfanew = int.from_bytes(data[0x3C:0x40], "little")
+            if data[e_lfanew:e_lfanew + 4] == b"PE\0\0":
+                return "PE executable/DLL"
+            if e_lfanew > len(data):
+                return "MZ header (PE header beyond sample)"
+    if data.startswith(b"\x7fELF"):
+        return "ELF binary"
+    if data[:4] in (
+        b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
+    ):
+        return "Mach-O binary"
+    if data.startswith(b"\xca\xfe\xba\xbe"):
+        return "Java class or Mach-O universal binary"
+    if data.startswith(b"!<arch>\n"):
+        return "ar archive (static library)"
+    if data.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        return "ZIP archive"
+    if data.startswith(b"7z\xbc\xaf\x27\x1c"):
+        return "7z archive"
+    if data.startswith(b"Rar!\x1a\x07"):
+        return "RAR archive"
+    if data.startswith(b"\x1f\x8b"):
+        return "gzip archive"
+    if data.startswith(b"BZh"):
+        return "bzip2 archive"
+    if data.startswith(b"\xfd7zXZ\x00"):
+        return "xz archive"
+    if data.startswith(b"\x28\xb5\x2f\xfd"):
+        return "zstd archive"
+    if data.startswith(b"MSCF"):
+        return "CAB archive"
+    if data.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return "OLE/CFB compound file"
+    if data.startswith(b"\x00asm"):
+        return "WebAssembly module"
+    if data[0x8001:0x8006] == b"CD001":
+        return "ISO 9660 image"
+    return None
+
+
+def load_allowlist(path: Path) -> dict[str, set[str]]:
+    allowed: dict[str, set[str]] = {}
+    if not path.exists():
+        return allowed
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or len(parts[0]) != 64:
+            print(f"::warning file={path}::ignoring malformed allowlist line")
+            continue
+        digest, rel = parts
+        try:
+            int(digest, 16)
+        except ValueError:
+            print(f"::warning file={path}::ignoring non-hex allowlist digest")
+            continue
+        allowed.setdefault(rel.strip(), set()).add(digest.lower())
+    return allowed
+
+
+def describe(path: str, data: bytes) -> str | None:
+    suffix = forbidden_suffix(path)
+    if suffix:
+        return f"forbidden {suffix} file"
+    if data.startswith(LFS_POINTER):
+        return "Git LFS pointer (content is not in the repository)"
+    kind = classify(data)
+    if kind:
+        return f"{kind} content"
+    if b"\x00" in data and not data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "opaque binary content (NUL bytes)"
+    return None
+
+
+def main() -> int:
+    base_env = os.environ.get("BASE_SHA", "").strip()
+    head_env = os.environ.get("HEAD_SHA", "").strip()
+    if not base_env or not head_env:
+        print("::error::BASE_SHA and HEAD_SHA are required")
+        return 1
+
+    base = resolve_commit(base_env)
+    head = resolve_commit(head_env)
+    paths = changed_paths(merge_base(base, head), head)
+
+    default_allowlist = Path(__file__).resolve().parent / "allowed_blobs.txt"
+    allowlist = load_allowlist(Path(os.environ.get("BLOB_ALLOWLIST", default_allowlist)))
+
+    errors: list[str] = []
+    permitted: list[str] = []
+
+    for path in paths:
+        data = read_blob_prefix(head, path, SAMPLE_BYTES)
+        if data is None:
+            errors.append(f"::error file={path}::changed path is not a readable blob (submodule or gitlink)")
+            continue
+
+        hashes = allowlist.get(path)
+        if hashes:
+            full = read_blob(head, path)
+            if full is None:
+                errors.append(f"::error file={path}::allowlisted path could not be read")
+                continue
+            digest = hashlib.sha256(full).hexdigest()
+            if digest in hashes:
+                permitted.append(path)
+                continue
+            errors.append(
+                f"::error file={path}::allowlisted path changed (sha256 {digest}); "
+                "update the allowlist after review"
+            )
+            continue
+
+        reason = describe(path, data)
+        if reason:
+            errors.append(f"::error file={path}::{reason}")
+
+    for path in permitted:
+        print(f"allowed by digest: {path}")
+
+    if errors:
+        print("Committed binaries, libraries, archives and opaque blobs are not allowed in this repository.")
+        print("If a data file is genuinely required, add its path and SHA-256 to .github/security/allowed_blobs.txt")
+        print("with the source, license and regeneration instructions in the pull request.")
+        for error in errors:
+            print(error)
+        return 1
+
+    print(f"Checked {len(paths)} changed path(s); no forbidden blobs found.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
