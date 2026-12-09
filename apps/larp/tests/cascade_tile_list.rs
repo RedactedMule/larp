@@ -3,7 +3,9 @@
 //! (`shaders/replace/b8f3f7979d6bbc50`) and read and marked by the cascade classifier's
 //! (`shaders/replace/191ecaed66eea3b1`). Read or written through a float view, the bits pass
 //! a format conversion (and the float4 load needs an optional typed UAV load format), so both
-//! replacements take that view as `RWBuffer<uint>` and move the words as they are.
+//! replacements take that view as `RWBuffer<uint>` and move the words as they are. The
+//! translated classifiers take the same view as uint too (`uint_buffer` in
+//! `crates/larp-shader/src/emit/by_hash.rs`); `shaders/replace/README.md` states the rule.
 
 const WRITER: &str = include_str!("../../../shaders/replace/b8f3f7979d6bbc50.compute.hlsl");
 const READER: &str = include_str!("../../../shaders/replace/191ecaed66eea3b1.compute.hlsl");
