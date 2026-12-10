@@ -67,11 +67,12 @@ command; on Linux use `sha256sum the-file.zip`. A matching hash proves the file
 is byte-identical to the published asset; it does not prove the build is free of
 bugs or malware.
 
-GitHub may also publish a **release attestation** for an asset. `gh attestation
-verify <asset> --repo larpcity/larp` checks that the asset belongs to the named
-release; the release attestation does not establish a reproducible build or a
-particular builder. Build provenance is not established by the release
-attestation alone.
+GitHub may also publish a **release attestation** for an asset. Verify it with
+`gh release verify-asset <tag> <asset>`; if your CLI does not have that command,
+pass the release predicate explicitly:
+`gh attestation verify <asset> --repo larpcity/larp --predicate-type https://in-toto.io/attestation/release/v0.2`.
+A release attestation binds an asset to a release; it does not establish a
+reproducible build or a particular builder.
 
 For an unfamiliar build, use a disposable non-admin VM or Windows Sandbox without
 credentials or personal saves. Do not disable antivirus or add exclusions to run
