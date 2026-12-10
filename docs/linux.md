@@ -105,6 +105,16 @@ Once configured, you can start the game simply with:
 - Defaults `AMD_VULKAN_ICD=RADV`.
 - If you supply `amd_fidelityfx_loader_dx12.dll` and point `LARP_FSR_PATH` at its folder (as a `Z:\...` Windows path), `linux/run.sh` enables FSR upscaling automatically.
 
+### AMD BC-250 (UMA override)
+
+A [reported BC-250 system](https://github.com/larpcity/larp/issues/4291) exposes its 15.2 GiB of unified RAM as a 3.50 GiB host-visible heap plus a 7 GiB device-local heap over the same physical memory. Under Proton, vkd3d reports that 7 GiB as `DedicatedVideoMemory`, which fails the layer's APU heuristic (its `<= 4 GiB` dedicated-memory test, alongside a shared-memory test, does not pass), so the log says `uma=false source="d3d12-arch1"` and the APU is budgeted like a discrete card. If the BC-250 is your GPU, force the override in `~/.config/larp/linux.env`:
+
+```bash
+LARP_UMA="1"
+```
+
+Then start a run and look for `uma=true` and `source="env"` on the `host device: memory architecture` line in `play.log`. Unset `LARP_UMA` in `~/.config/larp/linux.env` and the launch environment to restore auto-detection; `LARP_UMA="0"` instead forces discrete mode. Whether this prevents paging or OOM kills is unverified.
+
 ---
 
 ## Screen Blanking
