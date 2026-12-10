@@ -5,6 +5,8 @@ A tag or branch ref (``actions/checkout@v4``) can be moved by its owner after
 review. Pin third-party actions to a full 40-character commit SHA; keep the
 human-readable version in a trailing comment so update PRs stay reviewable.
 Local actions (``./...``) and Docker actions (``docker://...``) are exempt.
+This cannot tell whether a pin is reachable from the action's default branch;
+that needs the network, and an unreachable commit can later be collected.
 """
 
 import re
