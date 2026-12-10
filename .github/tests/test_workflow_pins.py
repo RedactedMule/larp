@@ -35,14 +35,14 @@ def find_unpinned(name: str, text: str) -> list[str]:
 
 
 def permission_writes(text: str) -> list[str]:
-    """Return every write-capable scope in any permissions mapping.
+    """Flag write-capable scopes and permissions we cannot verify as read-only.
 
     Handles workflow-level and job-level blocks, inline comments, quoted values
     and the ``permissions: write-all`` shorthand. An absent block returns [].
     """
     lines = text.splitlines()
     block_key = re.compile(r"^(\s*)permissions:\s*(?:#.*)?$")
-    inline_key = re.compile(r"^(\s*)permissions:\s*([A-Za-z-]+)\s*(?:#.*)?$")
+    inline_key = re.compile(r"^(\s*)permissions:\s*([^#]*?)\s*(?:#.*)?$")
     flow_key = re.compile(r"^(\s*)permissions:\s*\{([^}]*)\}\s*(?:#.*)?$")
     scope_line = re.compile(r"^(\s*)([A-Za-z0-9_-]+):\s*([^#\s]+)\s*(?:#.*)?$")
     writes: list[str] = []
@@ -50,26 +50,24 @@ def permission_writes(text: str) -> list[str]:
     while index < len(lines):
         line = lines[index]
         # Single-line flow mappings, e.g. `permissions: { contents: write }`.
-        # A multi-line flow mapping is rare in workflows; the block form below
-        # covers the normal shape.
         flow = flow_key.match(line)
         if flow:
-            for item in flow.group(2).split(","):
-                item = item.split("#", 1)[0]
+            for item in filter(str.strip, flow.group(2).split(",")):
                 if ":" not in item:
+                    writes.append(f"unrecognized permissions entry: {item}")
                     continue
                 name, value = item.split(":", 1)
                 name = name.strip().strip("'\"")
                 value = value.strip().strip("'\"")
-                if value == "write":
-                    writes.append(f"{len(flow.group(1))}: {name}: write")
+                if value not in ("read", "none"):
+                    writes.append(f"{len(flow.group(1))}: {name}: {value}")
             index += 1
             continue
 
         inline = inline_key.match(line)
         if inline and not block_key.match(line):
             value = inline.group(2).strip("'\"")
-            if value == "write-all":
+            if value != "read-all":
                 writes.append(f"{len(inline.group(1))}: permissions: {value}")
             index += 1
             continue
@@ -83,15 +81,15 @@ def permission_writes(text: str) -> list[str]:
         index += 1
         while index < len(lines):
             child = lines[index]
-            if not child.strip():
+            if not child.strip() or child.lstrip().startswith("#"):
                 index += 1
                 continue
             child_indent = len(child) - len(child.lstrip())
             if child_indent <= key_indent:
                 break
             scope = scope_line.match(child)
-            if scope and scope.group(3).strip("'\"") == "write":
-                writes.append(f"{child_indent}: {scope.group(2)}: write")
+            if not scope or scope.group(3).strip("'\"") not in ("read", "none"):
+                writes.append(child.strip())
             index += 1
     return writes
 
@@ -125,6 +123,12 @@ class WorkflowPinTest(unittest.TestCase):
             )
         )
         self.assertTrue(permission_writes("permissions: write-all\n"))
+        for quote in ('"', "'"):
+            self.assertTrue(permission_writes(f"permissions: {quote}write-all{quote}"))
+            self.assertEqual(permission_writes(f"permissions: {quote}read-all{quote}"), [])
+        self.assertTrue(permission_writes(
+            "permissions: {contents: read,\n  pull-requests: write}"
+        ))
         self.assertEqual(permission_writes("permissions: read-all\n"), [])
         self.assertEqual(permission_writes("permissions: {}\n"), [])
         # Flow-style mappings are valid YAML and must be covered.
