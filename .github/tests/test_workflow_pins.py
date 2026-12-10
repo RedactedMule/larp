@@ -43,11 +43,29 @@ def permission_writes(text: str) -> list[str]:
     lines = text.splitlines()
     block_key = re.compile(r"^(\s*)permissions:\s*(?:#.*)?$")
     inline_key = re.compile(r"^(\s*)permissions:\s*([A-Za-z-]+)\s*(?:#.*)?$")
+    flow_key = re.compile(r"^(\s*)permissions:\s*\{([^}]*)\}\s*(?:#.*)?$")
     scope_line = re.compile(r"^(\s*)([A-Za-z0-9_-]+):\s*([^#\s]+)\s*(?:#.*)?$")
     writes: list[str] = []
     index = 0
     while index < len(lines):
         line = lines[index]
+        # Single-line flow mappings, e.g. `permissions: { contents: write }`.
+        # A multi-line flow mapping is rare in workflows; the block form below
+        # covers the normal shape.
+        flow = flow_key.match(line)
+        if flow:
+            for item in flow.group(2).split(","):
+                item = item.split("#", 1)[0]
+                if ":" not in item:
+                    continue
+                name, value = item.split(":", 1)
+                name = name.strip().strip("'\"")
+                value = value.strip().strip("'\"")
+                if value == "write":
+                    writes.append(f"{len(flow.group(1))}: {name}: write")
+            index += 1
+            continue
+
         inline = inline_key.match(line)
         if inline and not block_key.match(line):
             value = inline.group(2).strip("'\"")
@@ -109,6 +127,18 @@ class WorkflowPinTest(unittest.TestCase):
         self.assertTrue(permission_writes("permissions: write-all\n"))
         self.assertEqual(permission_writes("permissions: read-all\n"), [])
         self.assertEqual(permission_writes("permissions: {}\n"), [])
+        # Flow-style mappings are valid YAML and must be covered.
+        self.assertTrue(permission_writes("permissions: { contents: write }\n"))
+        self.assertTrue(
+            permission_writes(
+                "jobs:\n  build:\n    permissions: { contents: write, issues: read }\n"
+            )
+        )
+        self.assertTrue(
+            permission_writes("permissions: { contents: write } # comment\n")
+        )
+        self.assertEqual(permission_writes("permissions: { contents: read }\n"), [])
+        self.assertEqual(permission_writes("permissions: {contents: read, issues: read}\n"), [])
 
     def test_detector(self) -> None:
         pinned = "a" * 40
