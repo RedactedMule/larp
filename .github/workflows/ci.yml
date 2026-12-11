@@ -49,18 +49,84 @@ jobs:
         run: |
           if [ -d locales ]; then
             python3 -c "
-          import glob, json, sys
+          import glob, json, os, sys
           ok = True
-          for p in sorted(glob.glob('locales/*.json')):
+          repl = chr(0xFFFD)
+          class Catalog(dict):
+              pass
+          # Plain json.load silently keeps the last duplicate key.
+          def hook(pairs):
+              obj = Catalog()
+              obj.dupes = []
+              for k, v in pairs:
+                  if k in obj and k not in obj.dupes:
+                      obj.dupes.append(k)
+                  obj[k] = v
+              return obj
+          def strings(v):
+              if isinstance(v, str):
+                  yield v
+              elif isinstance(v, dict):
+                  for x in v.values():
+                      yield from strings(x)
+              elif isinstance(v, list):
+                  for x in v:
+                      yield from strings(x)
+          paths = sorted(glob.glob('locales/*.json'))
+          catalogs = {}
+          for p in paths:
               try:
                   with open(p, 'r', encoding='utf-8') as f:
-                      json.load(f)
+                      catalogs[p] = json.load(f, object_pairs_hook=hook)
               except Exception as e:
                   print(f'::error file={p}::Invalid JSON: {e}')
                   ok = False
+          en = {}
+          for p in paths:
+              if os.path.basename(p) == 'en.json':
+                  data = catalogs.get(p)
+                  messages = data.get('messages') if isinstance(data, dict) else None
+                  if isinstance(messages, dict):
+                      en = messages
+                  break
+          for p in paths:
+              data = catalogs.get(p)
+              if data is None:
+                  continue
+              messages = data.get('messages') if isinstance(data, dict) else None
+              if not isinstance(messages, dict):
+                  print(f'::error file={p}::Missing or invalid messages object.')
+                  ok = False
+                  continue
+              for k in getattr(messages, 'dupes', []):
+                  print(f'::error file={p}::Duplicate key in messages: {k}')
+                  ok = False
+              for s in strings([val for name, val in data.items() if name != 'messages']):
+                  if repl in s:
+                      print(f'::error file={p}::U+FFFD replacement character in string value: {repr(s)}')
+                      ok = False
+                      break
+              for k, v in messages.items():
+                  if not isinstance(v, str) or not v.strip():
+                      print(f'::error file={p}::Empty, whitespace-only or non-string value for key {k}')
+                      ok = False
+                      continue
+                  if repl in k or repl in v:
+                      print(f'::error file={p}::U+FFFD replacement character for key {k}')
+                      ok = False
+                      continue
+                  # '?' only corrupts word-internally, and only where en has no '?' itself.
+                  en_v = en.get(k)
+                  if isinstance(en_v, str) and '?' in en_v:
+                      continue
+                  for i, ch in enumerate(v):
+                      if ch == '?' and 0 < i < len(v) - 1 and v[i - 1].isalnum() and v[i + 1].isalnum():
+                          print(f'::error file={p}::Word-internal ? (possible encoding corruption) for key {k}: {repr(v)}')
+                          ok = False
+                          break
           if not ok:
               sys.exit(1)
-          print('All locales/*.json files are valid JSON.')
+          print('All locales/*.json files are valid JSON and free of encoding corruption.')
           "
           fi
 
