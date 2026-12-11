@@ -1324,10 +1324,57 @@ fn widen_with(
 /// names a vertex past the declared count and is culled.
 fn corner_index_mask() -> u32 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
+    if *ON.get_or_init(|| mesh_edge_flags_word(std::env::var_os("LARP_MESH_EDGE_FLAGS").as_deref()))
+    {
         0x1FF
     } else {
         0x3FF
+    }
+}
+
+/// Whether `LARP_MESH_EDGE_FLAGS`'s value turns the edge flag on: only the
+/// literal `1`, ignoring surrounding whitespace cmd keeps (`set
+/// LARP_MESH_EDGE_FLAGS=1 && ...` stores `"1 "`). Unset, any other word, or
+/// a value that is not text reads as off.
+fn mesh_edge_flags_word(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1"))
+}
+
+#[cfg(test)]
+mod mesh_edge_flags_tests {
+    use super::mesh_edge_flags_word;
+    use std::ffi::OsStr;
+
+    fn word(value: &str) -> bool {
+        mesh_edge_flags_word(Some(OsStr::new(value)))
+    }
+
+    #[test]
+    fn only_literal_one_after_trimming_is_on() {
+        for value in ["1", " 1 ", "1\r", "1 ", " 1"] {
+            assert!(word(value), "{value:?} should turn mesh edge flags on");
+        }
+        for value in ["on", "true", "0", "", "2"] {
+            assert!(!word(value), "{value:?} should leave mesh edge flags off");
+        }
+        assert!(!mesh_edge_flags_word(None), "unset should be off");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_utf8_is_off() {
+        use std::os::unix::ffi::OsStrExt;
+        let value = OsStr::from_bytes(b"1\xff");
+        assert!(!mesh_edge_flags_word(Some(value)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_value_that_is_not_utf16_text_is_off() {
+        use std::os::windows::ffi::OsStringExt;
+        // `1` with a lone surrogate in it.
+        let value = std::ffi::OsString::from_wide(&[0x31, 0xD800]);
+        assert!(!mesh_edge_flags_word(Some(&value)));
     }
 }
 
