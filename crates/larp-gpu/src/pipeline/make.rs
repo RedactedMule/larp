@@ -1114,7 +1114,7 @@ fn budgeted_wait(
 fn quad_variant_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
+        let on = parse_quad_variant_wait(std::env::var("LARP_QUAD_VARIANT_WAIT").ok().as_deref());
         if on {
             tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
         }
@@ -1172,6 +1172,13 @@ fn run_budgeted_wait(
         }
     }
     action
+}
+
+/// The value of `LARP_QUAD_VARIANT_WAIT`: on only for `1`, the spaces around
+/// it gone (cmd keeps the space after `set LARP_QUAD_VARIANT_WAIT=1 && ...`,
+/// which kept it off). Unset, or not text, is off, as before.
+fn parse_quad_variant_wait(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -3195,7 +3202,7 @@ fn leave_out() -> &'static [String] {
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
+    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1"))) {
         return false;
     }
     static IS_AMD: OnceLock<bool> = OnceLock::new();
@@ -3657,6 +3664,20 @@ mod tests {
         assert!(!parse_quad_prewarm(Some("11")));
         assert!(parse_quad_prewarm(Some("1")));
         assert!(parse_quad_prewarm(Some(" 1 ")));
+    }
+
+    #[test]
+    fn parse_quad_variant_wait_is_on_only_for_trimmed_one() {
+        assert!(!parse_quad_variant_wait(None));
+        assert!(!parse_quad_variant_wait(Some("")));
+        assert!(!parse_quad_variant_wait(Some("0")));
+        assert!(!parse_quad_variant_wait(Some("0 ")));
+        assert!(!parse_quad_variant_wait(Some("true")));
+        assert!(!parse_quad_variant_wait(Some("11")));
+        assert!(parse_quad_variant_wait(Some("1")));
+        // The trailing space cmd keeps after `set LARP_QUAD_VARIANT_WAIT=1 && ...`.
+        assert!(parse_quad_variant_wait(Some("1 ")));
+        assert!(parse_quad_variant_wait(Some(" 1 ")));
     }
 
     #[test]

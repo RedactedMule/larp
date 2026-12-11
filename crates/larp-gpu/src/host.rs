@@ -1412,7 +1412,7 @@ pub(crate) fn d3d12_gbv_on() -> bool {
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_NOTE_BUFFERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LARP_NOTE_BUFFERS").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")))
 }
 
 /// `LARP_NOTE_BUFFERS=1`: a log line for each host buffer of 1 MiB or

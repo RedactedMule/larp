@@ -1887,7 +1887,7 @@ fn kept_check() -> bool {
     #[cfg(feature = "diagnostics")]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("LARP_KEPT_CHECK").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| std::env::var_os("LARP_KEPT_CHECK").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")))
     }
     #[cfg(not(feature = "diagnostics"))]
     false
