@@ -1334,6 +1334,14 @@ fn sync_atomics(s: &LiveStore) {
     STORE_INIT.store(true, Ordering::Release);
 }
 
+/// Whether a switch value from the environment or `controls.ini` is on:
+/// `1`, `on`, `true` or `yes`, ignoring case and surrounding whitespace —
+/// the words the settings layer maps onto an on/off row, so a value it
+/// fixed in the menu is read the same way here.
+fn switch_on(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
 fn store() -> &'static Mutex<LiveStore> {
     static STORE: OnceLock<Mutex<LiveStore>> = OnceLock::new();
     STORE.get_or_init(|| {
@@ -1345,10 +1353,10 @@ fn store() -> &'static Mutex<LiveStore> {
             .unwrap_or(1.0);
         let mut invert_y = std::env::var("LARP_MOUSE_INVERT_Y")
             .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
-            .is_ok_and(|v| v.trim() == "1");
+            .is_ok_and(|v| switch_on(&v));
         let mut wheel_inv = std::env::var("LARP_WHEEL_SCROLL_INVERT")
             .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
-            .is_ok_and(|v| v.trim() == "1");
+            .is_ok_and(|v| switch_on(&v));
         let mut auto_center = default_vehicle_auto_center();
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
@@ -1400,10 +1408,10 @@ fn store() -> &'static Mutex<LiveStore> {
             }
         }
         if let Some(v) = custom.get("invert_y") {
-            invert_y = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+            invert_y = switch_on(v);
         }
         if let Some(v) = custom.get("wheel_invert") {
-            wheel_inv = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+            wheel_inv = switch_on(v);
         }
         if let Some(v) = custom.get("vehicle_auto_center")
             && let Some(mode) = AutoCenterMode::parse(v)
@@ -1416,11 +1424,11 @@ fn store() -> &'static Mutex<LiveStore> {
             enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
         }
         let profile = load_profile(&mut raw_text, &mut custom);
-        let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+        let on_off = |v: &str| switch_on(v);
         let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
             on_off(v)
         } else if let Ok(v) = std::env::var("LARP_KEYBOARD_DRIVING") {
-            v.trim() == "1"
+            switch_on(&v)
         } else {
             // Preserve the resolved option if the user later changes profile or rebinds a key.
             let on = profile == Profile::Classic;
@@ -4201,6 +4209,18 @@ mod tests {
         assert_eq!(map.get("sensitivity").map(String::as_str), Some("2.5"));
         assert_eq!(map.get("jump").map(String::as_str), Some("E"));
         assert_eq!(map.get("sprint").map(String::as_str), Some("LSHIFT"));
+    }
+
+    #[test]
+    fn switch_values_take_1_on_true_and_yes_as_on() {
+        // The environment and `controls.ini` readers for invert_y,
+        // wheel_invert and keyboard_driving all take these words.
+        for word in ["1", "on", "ON", "true", "True", "yes", "YES", " on ", "1 "] {
+            assert!(switch_on(word), "{word:?} should be on");
+        }
+        for word in ["0", "off", "OFF", "false", "no", "", "2", "garbage"] {
+            assert!(!switch_on(word), "{word:?} should be off");
+        }
     }
 
     /// A controls.ini in UTF-16 (PowerShell 5's `>` and `Out-File`, Notepad's

@@ -5,11 +5,20 @@
 //!    which can cause `0x887A0005` Device Lost crashes.
 //! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
 //!
-//! Set `LARP_NO_ADVISOR=1` to silence.
+//! Set `LARP_NO_ADVISOR=1` (or `on` / `true` / `yes`) to silence.
+
+/// Whether `LARP_NO_ADVISOR` silences [`check`], read with
+/// [`larp_core::switch::on`] so the words the settings layer maps onto
+/// the advisor row (`1` / `true` / `on` / `yes` for `off` there) are the
+/// words that silence here too.
+#[cfg(any(windows, test))]
+fn silenced() -> bool {
+    larp_core::switch::on("LARP_NO_ADVISOR")
+}
 
 #[cfg(windows)]
 pub fn check(heap: Option<Option<u32>>, own_exe: Option<&std::path::Path>) {
-    if larp_hle::on_wine() || std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
+    if larp_hle::on_wine() || silenced() {
         return;
     }
 
@@ -159,6 +168,39 @@ mod tests {
     use super::parse_smbios_ram_below_rated;
 
     use super::nv_heap_command;
+
+    /// Restores `LARP_NO_ADVISOR` to what it was on drop.
+    struct AdvisorVarGuard(Option<std::ffi::OsString>);
+
+    impl Drop for AdvisorVarGuard {
+        fn drop(&mut self) {
+            // SAFETY: the test below holds its lock for the guard's whole life.
+            match &self.0 {
+                Some(value) => unsafe { std::env::set_var("LARP_NO_ADVISOR", value) },
+                None => unsafe { std::env::remove_var("LARP_NO_ADVISOR") },
+            }
+        }
+    }
+
+    #[test]
+    fn no_advisor_switch_words_silence_the_advisor() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = AdvisorVarGuard(std::env::var_os("LARP_NO_ADVISOR"));
+        for word in ["1", "on", "ON", "true", "True", "yes", " YES "] {
+            // SAFETY: only this test reads or writes this variable, under the lock.
+            unsafe { std::env::set_var("LARP_NO_ADVISOR", word) };
+            assert!(super::silenced(), "{word:?} should silence the advisor");
+        }
+        for word in ["0", "off", "OFF", "false", "no", ""] {
+            // SAFETY: as above.
+            unsafe { std::env::set_var("LARP_NO_ADVISOR", word) };
+            assert!(!super::silenced(), "{word:?} should not silence the advisor");
+        }
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("LARP_NO_ADVISOR") };
+        assert!(!super::silenced(), "unset should not silence the advisor");
+    }
 
     #[test]
     fn heap_command_is_the_bare_path_when_no_quoting_is_needed() {
