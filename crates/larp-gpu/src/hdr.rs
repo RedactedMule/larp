@@ -117,11 +117,16 @@ pub fn hdr_enabled() -> bool {
     hdr_wanted(HDR_ASKED.load(Ordering::Relaxed), env_on)
 }
 
-/// Whether a `LARP_HDR` value asks for HDR10: `1`, the spaces around it
-/// left out (a cmd line's `set LARP_HDR=1 && ...` leaves `1 `, which kept
-/// HDR off with nothing said), as `LARP_HDR_PAPER_WHITE` is read.
+/// Whether a `LARP_HDR` value asks for HDR10: the settings switch's
+/// on-words (`1`, `on`, `true`, `yes`, any case, the spaces around it left
+/// out -- a cmd line's `set LARP_HDR=1 && ...` leaves `1 `, which kept HDR
+/// off with nothing said), as `LARP_HDR_PAPER_WHITE` is read. Anything else
+/// (`0`, `off`, `false`, `no`, blank, or a word nobody listed) does not ask.
 fn asked_on(value: &str) -> bool {
-    value.trim() == "1"
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "on" | "true" | "yes"
+    )
 }
 
 #[cfg(test)]
@@ -203,12 +208,16 @@ mod tests {
     }
 
     #[test]
-    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
+    fn hdr_is_asked_for_by_1_or_a_switch_on_word() {
         // `set LARP_HDR=1 && larp.exe ...` in cmd leaves `1 `.
-        for v in ["1", "1 ", " 1", "\t1\r\n"] {
+        for v in [
+            "1", "1 ", " 1", "\t1\r\n", "on", "ON", " on ", "true", "TRUE", " true ", "yes", "YES",
+        ] {
             assert!(asked_on(v), "{v:?} asks for HDR");
         }
-        for v in ["", "0", " 0 ", "10", "on"] {
+        for v in [
+            "", "0", " 0 ", "10", "2", "off", "OFF", "false", "no", "garbage",
+        ] {
             assert!(!asked_on(v), "{v:?} does not");
         }
     }
