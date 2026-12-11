@@ -37,6 +37,12 @@ use crate::pipeline::host::HostPipeline;
 /// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
+/// Whether `value` switches the capture off: `0`, `off`, `false` or `no`,
+/// in any case (the words `docs/environment-variables.md` promises).
+fn off(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
 /// Whether draws are looked at for the colour without the interface:
 /// frame generation is on (`crate::dlssfg`), and the capture has not been
 /// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
@@ -47,11 +53,10 @@ pub(crate) fn wanted() -> bool {
     static OFF: AtomicBool = AtomicBool::new(false);
     static CHECKED: AtomicBool = AtomicBool::new(false);
     if !CHECKED.load(Ordering::Relaxed) {
-        let off = std::env::var("LARP_FG_HUDLESS")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
-        OFF.store(off, Ordering::Relaxed);
+        let disabled = std::env::var("LARP_FG_HUDLESS").is_ok_and(|v| off(&v));
+        OFF.store(disabled, Ordering::Relaxed);
         CHECKED.store(true, Ordering::Relaxed);
-        if off {
+        if disabled {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
@@ -323,4 +328,19 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hudless_off_words_are_case_insensitive() {
+        for value in ["0", "off", "OFF", "Off", "oFf", " off ", "false", "FALSE", "False", "fAlSe", " FALSE ", "no", "NO", "No", "nO"] {
+            assert!(off(value), "{value:?} should switch the capture off");
+        }
+        for value in ["", "1", "on", "true", "yes", "offf", "nop"] {
+            assert!(!off(value), "{value:?} should leave the capture on");
+        }
+    }
 }

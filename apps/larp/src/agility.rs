@@ -23,6 +23,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[used]
 pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 
+/// Whether `value` asks for Windows' own runtime instead of the bundled
+/// Agility SDK: `0`, `off` or `system`, in any case.
+fn off(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "system")
+}
+
 /// Windows reads [`D3D12SDKVersion`] when `d3d12.dll` is loaded; `build.rs`
 /// has that load wait for its first use, so this, first thing in `main`,
 /// sets the version Windows reads:
@@ -37,10 +43,10 @@ pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 ///   (asking for 620 of a 1.618 or 1.614 file makes Windows refuse
 ///   Direct3D 12 altogether, 0x887E0003).
 pub fn choose() {
-    let off = std::env::var("LARP_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
+    let os = std::env::var("LARP_AGILITY").is_ok_and(|v| off(&v));
     let core = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
     let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
-    let (version, why) = match (off, bytes.as_deref().map(agility_version)) {
+    let (version, why) = match (os, bytes.as_deref().map(agility_version)) {
         (true, _) => (os_runtime(), "LARP_AGILITY=0"),
         (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
         (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
@@ -199,6 +205,18 @@ mod tests {
         bytes.extend_from_slice(&((major << 16) | minor).to_le_bytes());
         bytes.extend_from_slice(&0x0002_0000_u32.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn agility_off_words_are_case_insensitive() {
+        for value in ["0", "off", "OFF", "Off", "oFf", " off ", "system", "SYSTEM", "System", "sYsTeM", " SYSTEM "] {
+            assert!(off(value), "{value:?} should choose Windows' own runtime");
+        }
+        // Only `0`, `off` and `system` choose it, as this reader has always
+        // taken them; `false` and `no` keep the bundled Agility SDK.
+        for value in ["", "1", "on", "true", "false", "FALSE", "no", "NO", "systems"] {
+            assert!(!off(value), "{value:?} should keep the bundled Agility SDK");
+        }
     }
 
     #[test]

@@ -69,8 +69,10 @@ fn opacity_of(value: &str) -> u8 {
     value.trim().parse::<u32>().map_or(50, |p| p.min(100) as u8)
 }
 
+/// Whether `value` hides a part: `0`, `off`, `false` or `no`, in any case
+/// (the words the settings row for the same variable maps onto off too).
 fn off(value: &str) -> bool {
-    matches!(value.trim(), "0" | "off" | "false")
+    matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
 }
 
 fn hidden() -> u32 {
@@ -154,4 +156,19 @@ pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32
     let x = if right { room_x.saturating_sub(margin) } else { margin.min(room_x) };
     let y = if bottom { room_y.saturating_sub(margin) } else { margin.min(room_y) };
     (x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_off_words_are_case_insensitive() {
+        for value in ["0", "off", "OFF", "Off", "oFf", " off ", "false", "FALSE", "False", "fAlSe", "no", "NO", "No", "nO"] {
+            assert!(off(value), "{value:?} should hide the part");
+        }
+        for value in ["", "1", "on", "true", "yes"] {
+            assert!(!off(value), "{value:?} should show the part");
+        }
+    }
 }
