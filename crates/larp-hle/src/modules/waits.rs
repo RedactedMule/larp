@@ -47,10 +47,13 @@ const MAX_WAIT_SPIN_US: u32 = 200;
 const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(1);
 
 /// Parse the opt-in spin window, keeping malformed values and unset values off.
+/// Parsed as `u64` so a value past `u32::MAX` clamps to the cap like any
+/// other too-large value, instead of failing to parse and reading as off.
 fn parse_wait_spin_us(raw: Option<&str>) -> u32 {
-    raw.and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(0)
-        .min(MAX_WAIT_SPIN_US)
+    let parsed = raw
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    parsed.min(u64::from(MAX_WAIT_SPIN_US)) as u32
 }
 
 /// The spin window is fixed at module initialization, before title imports are resolved.
@@ -60,11 +63,11 @@ fn wait_spin_us() -> u32 {
         let raw = std::env::var("LARP_WAIT_SPIN_US").ok();
         let requested = raw
             .as_deref()
-            .and_then(|value| value.trim().parse::<u32>().ok());
+            .and_then(|value| value.trim().parse::<u64>().ok());
         let spin_us = parse_wait_spin_us(raw.as_deref());
 
         if let Some(requested) = requested {
-            if requested > MAX_WAIT_SPIN_US {
+            if requested > u64::from(MAX_WAIT_SPIN_US) {
                 tracing::warn!(
                     requested_us = requested,
                     max_us = MAX_WAIT_SPIN_US,
@@ -194,7 +197,11 @@ mod tests {
         assert_eq!(parse_wait_spin_us(Some(" 50 ")), 50);
         assert_eq!(parse_wait_spin_us(Some("200")), 200);
         assert_eq!(parse_wait_spin_us(Some("201")), MAX_WAIT_SPIN_US);
+        assert_eq!(parse_wait_spin_us(Some("4294967295")), MAX_WAIT_SPIN_US);
+        // Past `u32::MAX`: clamps like the valid huge value above, not off.
+        assert_eq!(parse_wait_spin_us(Some("4294967296")), MAX_WAIT_SPIN_US);
         assert_eq!(parse_wait_spin_us(Some("not-a-number")), 0);
+        assert_eq!(parse_wait_spin_us(Some("-1")), 0);
     }
 
     #[test]
