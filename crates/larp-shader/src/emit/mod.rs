@@ -281,30 +281,80 @@ pub fn defer_pixel_discards() -> bool {
     *ENABLED.get_or_init(|| larp_core::switch::on("LARP_DEFER_DISCARDS"))
 }
 
+/// A `LARP_SHADER_OPT` / `LARP_SHADER_LOOP_LIMIT` number, parsed as
+/// `u128` so a value past `u32::MAX` reaches the caller's clamp/mask
+/// instead of failing to parse and reading as the fallback. The `0x`
+/// prefix is case-insensitive, and a leading `+` may precede it (decimal
+/// parsing already accepts a leading `+`).
+fn parse_shader_number(value: Option<&str>) -> Option<u128> {
+    let v = value?.trim();
+    let unsigned = v.strip_prefix('+').unwrap_or(v);
+    if let Some(hex) = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+    {
+        u128::from_str_radix(hex, 16).ok()
+    } else {
+        v.parse::<u128>().ok()
+    }
+}
+
 /// `LARP_SHADER_OPT`'s value; the established passes when it is unset or
 /// unreadable. Handle hoisting remains opt-in pending isolated runtime A/B.
+/// Masked in `u128`, so a bitmask past `u32::MAX` keeps its low pass bits
+/// instead of falling back to the established passes.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
+    parse_shader_number(value)
+        .map_or(bitcode::opt::DEFAULT, |n| (n & u128::from(bitcode::opt::ALL)) as u32)
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
-/// unreadable or 0.
+/// unreadable or 0. A value past `u32::MAX` clamps to `u32::MAX`, like
+/// that valid huge value, instead of reading as the default.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    match parsed {
-        Some(n) if n > 0 => n,
+    match parse_shader_number(value) {
+        Some(n) if n > 0 => n.min(u128::from(u32::MAX)) as u32,
         _ => lower::LOOP_LIMIT,
+    }
+}
+
+#[cfg(test)]
+mod shader_env_tests {
+    use super::bitcode::opt::{ALL, DEFAULT};
+    use super::{DEFAULT_LOOP_LIMIT, parse_loop_limit, parse_shader_opt};
+
+    #[test]
+    fn shader_opt_accepts_uppercase_hex_and_a_leading_plus() {
+        for value in ["16", "+16", "0x10", "0X10", "+0x10", "+0X10"] {
+            assert_eq!(parse_shader_opt(Some(value)), 16, "{value:?}");
+        }
+        assert_eq!(parse_shader_opt(Some("0X1F")), 0x1F);
+    }
+
+    #[test]
+    fn shader_opt_overflow_masks_instead_of_the_fallback() {
+        // `2^32`: the low pass bits are clear, so the mask is 0 -- not the
+        // fallback a failed `u32` parse used to read as.
+        assert_eq!(parse_shader_opt(Some("4294967296")), 0);
+        assert_eq!(parse_shader_opt(Some("4294967312")), 16);
+        assert_eq!(parse_shader_opt(Some("0x100000010")), 16);
+        assert_eq!(parse_shader_opt(Some("4294967295")), ALL);
+        assert_eq!(parse_shader_opt(None), DEFAULT);
+        assert_eq!(parse_shader_opt(Some("junk")), DEFAULT);
+    }
+
+    #[test]
+    fn loop_limit_accepts_uppercase_hex_and_clamps_overflow_to_u32_max() {
+        for value in ["16", "+16", "0x10", "0X10", "+0x10", "+0X10"] {
+            assert_eq!(parse_loop_limit(Some(value)), 16, "{value:?}");
+        }
+        assert_eq!(parse_loop_limit(Some("+0X1F")), 0x1F);
+        assert_eq!(parse_loop_limit(Some("4294967295")), u32::MAX);
+        assert_eq!(parse_loop_limit(Some("4294967296")), u32::MAX);
+        assert_eq!(parse_loop_limit(Some("0x100000000")), u32::MAX);
+        assert_eq!(parse_loop_limit(Some("0")), DEFAULT_LOOP_LIMIT);
+        assert_eq!(parse_loop_limit(None), DEFAULT_LOOP_LIMIT);
+        assert_eq!(parse_loop_limit(Some("junk")), DEFAULT_LOOP_LIMIT);
     }
 }
 
