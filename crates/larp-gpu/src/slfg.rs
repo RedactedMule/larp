@@ -272,7 +272,12 @@ pub(crate) fn init() {
 /// switch the log off instead of naming a folder called `0 `. Any other
 /// value is the folder as written, surrounding spaces included.
 fn log_folder(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    value.filter(|v| !v.is_empty() && v.to_string_lossy().trim() != "0").map(PathBuf::from)
+    value
+        .filter(|v| {
+            !v.is_empty()
+                && larp_core::switch::match_word(&v.to_string_lossy(), &["0"]).is_none()
+        })
+        .map(PathBuf::from)
 }
 
 fn load_and_init() -> Result<(), String> {
@@ -283,7 +288,9 @@ fn load_and_init() -> Result<(), String> {
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in {}", dir.display()));
     }
-    if std::env::var("LARP_STREAMLINE_VERIFY").is_ok_and(|v| v.trim() == "0") {
+    if std::env::var("LARP_STREAMLINE_VERIFY").is_ok_and(|v| {
+        larp_core::switch::match_word(&v, &["0"]).is_some()
+    }) {
         tracing::warn!("Streamline: the interposer's signature is not checked (LARP_STREAMLINE_VERIFY=0)");
     } else {
         verify_signature(&path)?;
