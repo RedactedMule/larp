@@ -526,7 +526,7 @@ fn the_committing_rename_is_retried_until_it_succeeds_and_then_propagates_the_er
     rename_retry(Duration::from_secs(2), Duration::from_millis(10), || {
         calls += 1;
         if calls < 4 {
-            Err(std::io::ErrorKind::PermissionDenied.into())
+            Err(std::io::Error::from_raw_os_error(5))
         } else {
             Ok(())
         }
@@ -575,7 +575,7 @@ fn the_committing_rename_is_retried_until_it_succeeds_and_then_propagates_the_er
     rename_with_retry(&staged, &root.join("v1"), |from, to| {
         calls += 1;
         if calls < 3 {
-            Err(std::io::ErrorKind::PermissionDenied.into())
+            Err(std::io::Error::from_raw_os_error(5))
         } else {
             std::fs::rename(from, to)
         }
@@ -603,7 +603,7 @@ fn rename_retry_expiry_follows_the_injected_clock() {
         Duration::from_millis(10),
         || {
             calls += 1;
-            Err::<(), std::io::Error>(std::io::ErrorKind::PermissionDenied.into())
+            Err::<(), std::io::Error>(std::io::Error::from_raw_os_error(5))
         },
         || clock.get(),
         |d| clock.set(clock.get() + d),
@@ -627,15 +627,19 @@ fn rename_errors_are_never_retried_off_windows() {
         std::io::Error::from_raw_os_error(33),
     ] {
         let raw = error.raw_os_error();
+        let kind = error.kind();
         let mut calls = 0;
         let got = rename_retry(Duration::from_secs(2), Duration::from_millis(10), || {
             calls += 1;
-            Err::<(), std::io::Error>(std::io::Error::from_raw_os_error(raw.unwrap_or(0)))
+            Err::<(), std::io::Error>(match raw {
+                Some(code) => std::io::Error::from_raw_os_error(code),
+                None => std::io::Error::from(kind),
+            })
         })
         .unwrap_err();
         assert_eq!(calls, 1, "raw {raw:?} must not be retried off Windows");
         assert_eq!(got.raw_os_error(), raw);
-        let _ = error;
+        assert_eq!(got.kind(), kind);
     }
 }
 
