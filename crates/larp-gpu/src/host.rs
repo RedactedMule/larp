@@ -27,6 +27,8 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
+pub(crate) mod sendprep;
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -131,6 +133,9 @@ pub(crate) struct Host {
     uma: bool,
     /// Whether the UMA adapter supports cache-coherent CPU/GPU access.
     cache_coherent_uma: bool,
+    /// The Vulkan queues in the family behind `queues[GRAPHICS]`, or why
+    /// the count is not known ([`Host::graphics_queues`]).
+    graphics_queues: Result<crate::vkqueue::GraphicsQueues, String>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1483,7 +1488,7 @@ pub(crate) fn d3d12_gbv_on() -> bool {
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_NOTE_BUFFERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LARP_NOTE_BUFFERS").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")))
 }
 
 /// `LARP_NOTE_BUFFERS=1`: a log line for each host buffer of 1 MiB or
@@ -2461,6 +2466,34 @@ fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
     )
 }
 
+/// The line after the frame line, indented as its continuation, while
+/// there is anything to say (`crate::pipeline::since_report`): the host
+/// pipelines made (loaded or compiled) and the title threads' waits for one
+/// that ended since the last line, their milliseconds and the longest; then
+/// what is under way at this line: title threads waiting for a pipeline (the
+/// title stalled on one), those of them making it themselves, the workers
+/// making one, and pipelines queued. A wait or a make that spans
+/// a line is counted when it ends and shows as under way until then. The
+/// counts are of the stretch since the last line and do not say which
+/// frame a wait made long.
+fn pipelines_line(s: crate::pipeline::SinceReport) -> Option<String> {
+    (s != crate::pipeline::SinceReport::default()).then(|| {
+        format!(
+            "  pipelines since the last line: {} made, {} waits for one ended, {:.1} ms waited, \
+             the longest {:.1} ms; under way now: {} title threads waiting, {} of them making it, \
+             {} workers making one, {} queued",
+            s.made,
+            s.waits,
+            s.waited_us as f64 / 1e3,
+            s.longest_us as f64 / 1e3,
+            s.waiting_now,
+            s.making_now,
+            s.workers_making,
+            s.queued,
+        )
+    })
+}
+
 /// The frame line's words for the card's busy share ([`card_clock_line`]).
 fn busy_text(busy: Option<f64>) -> String {
     match busy {
@@ -2748,8 +2781,8 @@ fn vkd3d_reports_faults() -> Option<String> {
         .then_some(config)
 }
 
-/// The host GPU, created on first use; `None` without one (a run then
-/// behaves as before: nothing executes).
+/// The host GPU, created on first use; None only in larp-gpu's own test
+/// binary when no usable device exists (normal runs exit with code 78).
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
 pub(crate) fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
@@ -2785,11 +2818,91 @@ pub(crate) fn host() -> Option<&'static Host> {
             }
         }
         Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+            let text = match setup_failed() {
+                Some(step) => setup_refusal(step, &e.to_string(), e.code().0),
+                None => no_device_refusal(&e.to_string(), on_wine()),
+            };
+            if tracing::enabled!(tracing::Level::ERROR) {
+                tracing::error!("{text}");
+            } else {
+                eprintln!("{text}");
+            }
+            // Only larp-gpu's own test binary returns None so device-dependent
+            // tests can skip; normal runs exit with code 78.
+            if !cfg!(test) {
+                std::process::exit(EXIT_UNSUPPORTED_GPU);
+            }
             None
         }
     })
     .as_ref()
+}
+
+/// The text a run stopped for having no usable D3D12 device: `error` is the
+/// last adapter's refusal (`create`).
+fn no_device_refusal(error: &str, wine: bool) -> String {
+    format!(
+        "host device: no usable D3D12 device ({error}), so larp stops here instead of starting the title with \
+         nothing to draw with. larp needs a DirectX 12 GPU with enhanced barriers, mesh shaders and DXR: check \
+         that the GPU driver is current, that a laptop runs larp on its discrete GPU, and that \
+         Larp\\bin\\D3D12\\D3D12Core.dll is the one the package ships (enhanced barriers come from that runtime). \
+         Supported GPUs: {SUPPORTED_GPUS}.{}",
+        if wine {
+            " Under Wine/Proton the device comes from vkd3d-proton: check that vkd3d-proton and the Vulkan driver \
+             are current."
+        } else {
+            ""
+        }
+    )
+}
+
+/// The step of `create` after the device was made that failed, if one did:
+/// its queues, fences and event are no adapter's missing feature.
+static SETUP_FAILED: Mutex<Option<&'static str>> = Mutex::new(None);
+
+fn setup_failed() -> Option<&'static str> {
+    *SETUP_FAILED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `result` of setup step `what` of `create`, remembered if it failed.
+fn step<T>(what: &'static str, result: windows::core::Result<T>) -> windows::core::Result<T> {
+    if result.is_err() {
+        *SETUP_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(what);
+    }
+    result
+}
+
+/// The text a run stopped for a setup step that failed after the device was
+/// made (`step`).
+fn setup_refusal(what: &str, error: &str, code: i32) -> String {
+    format!(
+        "host device: the D3D12 device was made, but {what} failed ({error}, HRESULT {code:#010x}), so larp \
+         stops here. This is no missing GPU feature: update the GPU driver and close other programs using the \
+         GPU heavily; if it keeps happening, attach play.log to an issue."
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn a_setup_failure_names_its_step_and_code_and_is_no_missing_feature() {
+    let text = setup_refusal("creating the copy fence", "Not enough memory resources", 0x8007000E_u32 as i32);
+    assert!(text.starts_with("host device: the D3D12 device was made, but creating the copy fence failed"));
+    assert!(text.contains("HRESULT 0x8007000e"), "{text}");
+    assert!(text.contains("no missing GPU feature"));
+    assert!(!text.contains("D3D12Core.dll"));
+    assert_eq!(step("x", Ok::<u8, windows::core::Error>(1)).ok(), Some(1));
+}
+
+#[cfg(test)]
+#[test]
+fn a_run_without_a_device_says_why_and_what_to_check() {
+    let text = no_device_refusal("the host device has no D3D12 enhanced barriers", false);
+    assert!(text.starts_with("host device: no usable D3D12 device (the host device has no D3D12 enhanced barriers)"));
+    for needle in ["driver", "discrete GPU", "D3D12Core.dll", SUPPORTED_GPUS] {
+        assert!(text.contains(needle), "{needle:?} missing from {text:?}");
+    }
+    assert!(!text.contains("vkd3d"));
+    assert!(no_device_refusal("x", true).contains("vkd3d-proton"));
 }
 
 /// Whether [`larp_shader::emit::ps_keep_waterfall_enabled`] defaults on:
@@ -3258,8 +3371,9 @@ fn require_ray_queries(device: &ID3D12Device) -> Result<(), String> {
     Ok(())
 }
 
-/// The process' exit code for a GPU without ray tracing (not 3: that is
-/// `abort()`'s on Windows and under Wine).
+/// The process' exit code for a GPU larp can't run on: no ray tracing,
+/// missing shader capabilities or no usable D3D12 device at all (not 3: that
+/// is `abort()`'s on Windows and under Wine).
 const EXIT_UNSUPPORTED_GPU: i32 = 78;
 
 #[cfg(test)]
@@ -3558,24 +3672,35 @@ fn create() -> windows::core::Result<Host> {
         // its device proxy (the native queue behind it is ours to submit on).
         let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
             Some(queue) => queue,
-            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ..Default::default()
-            })?,
+            None => step(
+                "creating the direct queue",
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                }),
+            )?,
         };
-        let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: crate::queues::COMPUTE_TYPE,
-            ..Default::default()
-        })?;
-        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
-            ..Default::default()
-        })?;
-        let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let event = CreateEventW(None, false, false, None)?;
+        let compute: ID3D12CommandQueue = step(
+            "creating the compute queue",
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: crate::queues::COMPUTE_TYPE,
+                ..Default::default()
+            }),
+        )?;
+        let graphics_queues = crate::vkqueue::graphics_queues(&device, &queue);
+        let fence: ID3D12Fence = step("creating the direct fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+        let compute_fence: ID3D12Fence =
+            step("creating the compute fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+        let copy_queue: ID3D12CommandQueue = step(
+            "creating the copy queue",
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            }),
+        )?;
+        let copy_fence: ID3D12Fence = step("creating the copy fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+        let tiles_fence: ID3D12Fence = step("creating the tiles fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+        let event = step("creating the fence event", CreateEventW(None, false, false, None))?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
@@ -3710,6 +3835,7 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             uma,
             cache_coherent_uma,
+            graphics_queues,
         })
     }
 }
@@ -7797,7 +7923,9 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    // Without a published host there are no flights to settle. A CPU fence
+    // wait must neither start nor wait for the creation of the D3D12 device.
+    let Some(host) = host_if_initialized() else {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
@@ -11574,18 +11702,48 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
+        self.send_late(queue, |submitted| self.execute_late_locked(submitted, lists, order, queue, after));
+    }
+
+    /// Keep a split submission atomic. Frame generation may submit again,
+    /// so report the total only once the submission lock has been released.
+    fn send_late(&self, queue: usize, send: impl FnOnce(&mut [u64; 2]) -> usize) {
+        self.sweep(true);
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let n_lists = send(&mut submitted);
+        drop(submitted);
+        if queue == crate::queues::GRAPHICS && n_lists != 0 {
+            crate::dlssfg::graphics_submitted(self, n_lists);
+        }
+    }
+
+    /// [`Host::execute_late`] with `self.submitted` already held by the caller
+    /// (used by [`sendprep::execute`] so a split submission's groups are planned
+    /// and sent atomically without interleaving from other submission paths).
+    pub(super) fn execute_late_locked(
+        &self,
+        submitted: &mut [u64; 2],
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+    ) -> usize {
+        if order.is_empty() {
+            crate::list::recycle(lists, &order);
+            return 0;
+        }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
         let n_lists = order.len();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after)
+            self.submit_locked(submitted, &runs, true, false, queue, after)
         };
-        let Some((submitted, sent)) = sent else {
+        let Some(sent) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
-            return;
+            return 0;
         };
         let most = {
             let mut line = line();
@@ -11640,10 +11798,7 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
-        if queue == crate::queues::GRAPHICS {
-            crate::dlssfg::graphics_submitted(self, n_lists);
-        }
+        n_lists
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -11798,16 +11953,29 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        let _zones = crate::submitzones::submission();
+        crate::submitzones::to(crate::submitzones::Place::Sweep);
+        self.sweep(late);
+        crate::submitzones::to(crate::submitzones::Place::Lock);
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after)?;
+        Some((submitted, sent))
+    }
+
+    fn submit_locked(
+        &self,
+        mut submitted: &mut [u64; 2],
+        runs: &[&HostList],
+        late: bool,
+        own: bool,
+        queue: usize,
+        after: [u64; 2],
+    ) -> Option<Sent> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
         #[cfg(feature = "diagnostics")]
         let _fed = crate::heapfeed::Submitting::to(queue);
-        // The profiler's zones of the stages from here to the return.
-        let _zones = crate::submitzones::submission();
-        crate::submitzones::to(crate::submitzones::Place::Sweep);
-        self.sweep(late);
-        crate::submitzones::to(crate::submitzones::Place::Lock);
         let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
@@ -11817,7 +11985,6 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -12307,7 +12474,7 @@ impl Host {
                 sent_at: crate::cardzones::sent_at(),
             };
             working(was_working);
-            return Some((submitted, sent));
+            return Some(sent);
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -12515,11 +12682,8 @@ impl Host {
         if crate::host::late() {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         }
-        // What waited for this submission goes once the submission lock is
-        // let go (the drops need no lock of ours, and no other submission
-        // need wait for them), and still before the caller hears that the
+        // What waited for this submission goes before the caller hears that the
         // submission is done.
-        drop(submitted);
         bury(this_submission);
         working(was_working);
         None
@@ -16239,6 +16403,7 @@ impl Meter {
             crate::pager::line(frames);
             crate::mips::line(frames);
             crate::slotfree::line(frames);
+            crate::texevents::view_age_line();
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
             #[cfg(feature = "diagnostics")]
@@ -16392,8 +16557,12 @@ impl Meter {
                 tracing::info!("{line}");
             }
             crate::reflex::line();
+            if let Some(line) = pipelines_line(crate::pipeline::since_report()) {
+                tracing::info!("{line}");
+            }
             crate::cardzones::report();
             crate::shadow::memory_line();
+            crate::shadow::owned_copy_stats_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
@@ -16550,6 +16719,47 @@ mod preparing_tests {
     }
 }
 
+/// One test run alone in a process of its own: the test binary started again
+/// for that test, for tests that read or change process-wide state other tests
+/// of the binary also touch.
+#[cfg(test)]
+mod alone_in_process {
+    /// Set, to the test's name, in the process [`start`] starts.
+    const MARKER: &str = "TEST_ALONE_OF";
+
+    /// Where the process is the one [`start`] made for the test `name` of
+    /// `module` (a `module_path!()`), runs `body`; where there is no marker,
+    /// starts that process with `envs` set; a process with the marker set for
+    /// another test (or by the caller) fails, so that isolation is never
+    /// skipped.
+    pub(super) fn alone(module: &str, name: &str, envs: &[(&str, &str)], body: impl FnOnce()) {
+        match std::env::var(MARKER) {
+            Ok(of) if of == name => body(),
+            Ok(of) => panic!("{MARKER} is {of:?} in the process of test {name:?}"),
+            Err(_) => start(module, name, envs),
+        }
+    }
+
+    /// Starts the test binary for the test `name` of `module` alone, with
+    /// `envs` set, and checks it passed.
+    pub(super) fn start(module: &str, name: &str, envs: &[(&str, &str)]) {
+        let path = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
+            .env(MARKER, name)
+            .envs(envs.iter().copied())
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+    }
+}
+
 #[cfg(test)]
 mod meter_tests {
     use std::sync::Arc;
@@ -16699,40 +16909,17 @@ mod meter_tests {
         meter.frame_at(hwnd, now);
     }
 
-    /// Set, to the test's name, in the process [`alone`] starts.
-    const ALONE: &str = "LARP_METER_TEST_ALONE";
-
-    /// Runs `body` as the only test of a process of its own: the test
-    /// binary started again for the test `name` of this module, so that no
-    /// other test, on a device machine ones that make host objects, send
-    /// lists and take the card's clock, bumps the process-wide counters a
-    /// Meter reads while it runs. Where the process is that one, runs `body`;
-    /// a process with the variable set for another test (or by the caller)
-    /// fails, so that isolation is never skipped.
+    /// Runs `body` as the only test of a process of its own (see
+    /// [`super::alone_in_process`]), so that no other test, on a device
+    /// machine ones that make host objects, send lists and take the card's
+    /// clock, bumps the process-wide counters a Meter reads while it runs.
     fn alone(name: &str, body: impl FnOnce()) {
-        match std::env::var(ALONE) {
-            Ok(of) if of == name => return body(),
-            Ok(of) => panic!("{ALONE} is {of:?} in the process of test {name:?}"),
-            Err(_) => start_alone(name),
-        }
+        super::alone_in_process::alone(module_path!(), name, &[], body);
     }
 
     /// Starts the test binary for the test `name` alone and checks it passed.
     fn start_alone(name: &str) {
-        let path = module_path!();
-        let path = path.split_once("::").map_or(path, |(_, rest)| rest);
-        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
-            .env(ALONE, name)
-            .output()
-            .expect("the test binary started again");
-        let said = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // One test run: a name that matches none passes with 0.
-        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+        super::alone_in_process::start(module_path!(), name, &[]);
     }
 
     /// A thread that bumps counters a Meter reads, as device tests of other
@@ -16814,7 +17001,9 @@ mod meter_tests {
     /// Held by a test for as long as it drives a Meter or changes what one
     /// reads: a Meter takes process-wide counters, so two driven at once
     /// under the parallel runner take each other's counts. No test outside
-    /// this module may drive one or bump the counters these tests read.
+    /// this module may drive one or bump the counters these tests read; the
+    /// pipeline waits' counters are bumped by tests in `pipeline::make` too,
+    /// so the tests that read those take `make_testing::counted_waits` as well.
     ///
     /// The host is made before it returns (`host()`, once per process): a
     /// Meter's report asks for it, and the first ask logs on the asking
@@ -17064,6 +17253,168 @@ mod meter_tests {
             "  card memory, the system's count: the card's own in use 9012 MB of a budget of 10300 MB, the PC's \
              shared with the card in use 312 MB of 15000 MB"
         );
+    }
+
+    #[test]
+    fn the_pipelines_line_says_makes_and_waits_only_while_there_are_any() {
+        use crate::pipeline::SinceReport;
+        assert_eq!(pipelines_line(SinceReport::default()), None);
+        let ended = SinceReport {
+            made: 99,
+            waits: 107,
+            waited_us: 19_267_000,
+            longest_us: 2_437_000,
+            ..SinceReport::default()
+        };
+        assert_eq!(
+            pipelines_line(ended).as_deref(),
+            Some(
+                "  pipelines since the last line: 99 made, 107 waits for one ended, 19267.0 ms waited, \
+                 the longest 2437.0 ms; under way now: 0 title threads waiting, \
+                 0 of them making it, 0 workers making one, 0 queued"
+            )
+        );
+    }
+
+    #[test]
+    fn a_report_between_any_two_steps_of_two_waits_takes_each_wait_whole() {
+        use crate::pipeline::make_testing::{wait_begins, wait_ends};
+        let _serial = serial();
+        let _waits = crate::pipeline::make_testing::counted_waits();
+        // Two title threads' waits: both begin, then one ends after 6 s and
+        // the other after 5.5 s. Each step is one under the waits' lock, so
+        // a report falls between two steps; at each place it can fall, the
+        // first report has each wait under way or ended with its whole time,
+        // and the next report has the rest: (waiting now, waits ended, us
+        // waited, the longest).
+        let steps = [None, None, Some(6_000_000), Some(5_500_000)];
+        let both = (0, 2, 11_500_000, 6_000_000);
+        let expected = [
+            ((0, 0, 0, 0), both),
+            ((1, 0, 0, 0), both),
+            ((2, 0, 0, 0), both),
+            ((1, 1, 6_000_000, 6_000_000), (0, 1, 5_500_000, 5_500_000)),
+            (both, (0, 0, 0, 0)),
+        ];
+        let step = |s: &Option<u64>| match *s {
+            None => wait_begins(),
+            Some(us) => wait_ends(us),
+        };
+        let said =
+            |r: crate::pipeline::SinceReport| (r.waiting_now, r.waits, r.waited_us, r.longest_us);
+        for (at, (first, next)) in expected.into_iter().enumerate() {
+            crate::pipeline::since_report();
+            steps[..at].iter().for_each(step);
+            let first_said = said(crate::pipeline::since_report());
+            steps[at..].iter().for_each(step);
+            let next_said = said(crate::pipeline::since_report());
+            assert_eq!((first_said, next_said), (first, next), "a report after {at} steps");
+        }
+    }
+
+    #[test]
+    fn two_title_threads_waiting_for_one_pipeline_are_two_waits() {
+        use crate::pipeline::make_testing::threads_wait_for_one_pipeline;
+        use crate::pipeline::since_report;
+        let _serial = serial();
+        let _waits = crate::pipeline::make_testing::counted_waits();
+        since_report();
+        let meanwhile = threads_wait_for_one_pipeline(2, since_report);
+        assert_eq!((meanwhile.waiting_now, meanwhile.waits, meanwhile.waited_us), (2, 0, 0));
+        let after = since_report();
+        assert_eq!((after.waiting_now, after.waits), (0, 2), "{after:?}");
+        assert!(
+            after.longest_us <= after.waited_us && after.waited_us <= 2 * after.longest_us,
+            "{after:?}"
+        );
+    }
+
+    #[test]
+    fn a_wait_within_a_frames_budget_is_a_wait_too() {
+        alone("a_wait_within_a_frames_budget_is_a_wait_too", || {
+            use crate::pipeline::make_testing::budgeted_wait_for_one_never_made;
+            use crate::pipeline::since_report;
+            let _serial = serial();
+            let _waits = crate::pipeline::make_testing::counted_waits();
+            since_report();
+            budgeted_wait_for_one_never_made(std::time::Duration::from_millis(3));
+            let r = since_report();
+            assert_eq!((r.waiting_now, r.making_now, r.waits), (0, 0, 1), "{r:?}");
+            assert!(r.waited_us >= 3_000 && r.longest_us == r.waited_us, "{r:?}");
+        });
+    }
+
+    #[test]
+    fn reports_beside_waits_ending_on_other_threads_take_each_wait_whole() {
+        alone(
+            "reports_beside_waits_ending_on_other_threads_take_each_wait_whole",
+            || {
+                use crate::pipeline::make_testing::{wait_begins, wait_ends};
+                use std::sync::atomic::{AtomicU64, Ordering};
+                const THREADS: u64 = 4;
+                const EACH: u64 = 20_000;
+                const US: u64 = 1_000;
+                let _serial = serial();
+                let _waits = crate::pipeline::make_testing::counted_waits();
+                crate::pipeline::since_report();
+                let finished = AtomicU64::new(0);
+                let (mut reports, mut ended) = (0u64, 0u64);
+                let mut check = |r: crate::pipeline::SinceReport| {
+                    assert_eq!(r.waited_us, r.waits * US, "{r:?}");
+                    assert_eq!(r.longest_us, if r.waits == 0 { 0 } else { US }, "{r:?}");
+                    assert!(r.waiting_now <= THREADS, "{r:?}");
+                    reports += 1;
+                    ended += r.waits;
+                    r
+                };
+                std::thread::scope(|s| {
+                    for _ in 0..THREADS {
+                        s.spawn(|| {
+                            for _ in 0..EACH {
+                                wait_begins();
+                                wait_ends(US);
+                            }
+                            finished.fetch_add(1, Ordering::Relaxed);
+                        });
+                    }
+                    while finished.load(Ordering::Relaxed) < THREADS {
+                        check(crate::pipeline::since_report());
+                    }
+                });
+                let last = check(crate::pipeline::since_report());
+                assert_eq!(last.waiting_now, 0);
+                assert_eq!(ended, THREADS * EACH, "over {reports} reports");
+            },
+        );
+    }
+
+    #[test]
+    fn the_pipelines_line_says_a_wait_under_way_before_any_ends() {
+        use crate::pipeline::SinceReport;
+        // A compile longer than the stretch between two lines: nothing made
+        // and no wait ended yet, one title thread waiting for it and one
+        // making it, three more queued.
+        let under_way = SinceReport {
+            waiting_now: 1,
+            making_now: 1,
+            queued: 3,
+            ..SinceReport::default()
+        };
+        assert_eq!(
+            pipelines_line(under_way).as_deref(),
+            Some(
+                "  pipelines since the last line: 0 made, 0 waits for one ended, 0.0 ms waited, \
+                 the longest 0.0 ms; under way now: 1 title threads waiting, 1 of them making it, \
+                 0 workers making one, 3 queued"
+            )
+        );
+        // Only the workers busy with the queued ones, no title thread
+        // waiting: said too, the compiling apart from the waiting.
+        let queued = SinceReport { workers_making: 8, queued: 40, ..SinceReport::default() };
+        assert!(pipelines_line(queued).is_some_and(|l| l.ends_with(
+            "under way now: 0 title threads waiting, 0 of them making it, \
+             8 workers making one, 40 queued"
+        )));
     }
 
     #[test]
@@ -19229,6 +19580,17 @@ impl Host {
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
+    /// How many Vulkan queues vkd3d-proton has in the family the graphics
+    /// queue runs on, and from where, read once when the device was made
+    /// ([`crate::vkqueue::graphics_queues`]); an error says why it is not
+    /// known (always on a native D3D12 driver).
+    pub(crate) fn graphics_queues(&self) -> Result<crate::vkqueue::GraphicsQueues, &str> {
+        self.graphics_queues
+            .as_ref()
+            .copied()
+            .map_err(String::as_str)
+    }
+
     /// The host adapter's dedicated video memory in bytes (its physical
     /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
     /// budget this does not move with other processes or `--card-budget`.
@@ -21301,8 +21663,25 @@ mod timing_switch_tests {
 
 #[cfg(test)]
 mod initialized_host_tests {
-    use super::initialized;
+    use super::{HOST, initialized, late, settle_for_fence};
     use std::sync::OnceLock;
+
+    #[test]
+    fn early_fence_wait_does_not_create_a_host() {
+        // `LARP_GPU_TIMING=0` makes `late()` true in the process of its own, so
+        // `settle_now` reaches its `host_if_initialized()` branch.
+        super::alone_in_process::alone(
+            module_path!(),
+            "early_fence_wait_does_not_create_a_host",
+            &[("LARP_GPU_TIMING", "0")],
+            || {
+                assert!(late());
+                assert!(HOST.get().is_none());
+                settle_for_fence();
+                assert!(HOST.get().is_none(), "a CPU fence wait initialized D3D12");
+            },
+        );
+    }
 
     #[test]
     fn optional_lookup_does_not_initialize_the_cell() {
