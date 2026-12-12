@@ -313,6 +313,35 @@ fn stage_kept(
 const RENAME_WAIT: Duration = Duration::from_secs(2);
 const RENAME_DELAY: Duration = Duration::from_millis(10);
 
+/// Names tried for a container being deleted past a held `.gone`
+/// leftover (`<container>.gone`, then `<container>.<k>.gone`): one stuck
+/// leftover must not fail every later delete of that container.
+const SPARE_GONE_NAMES: u32 = 8;
+
+fn gone_candidate(dir: &Path, k: u32) -> PathBuf {
+    match k {
+        0 => dir.with_extension("gone"),
+        k => dir.with_extension(format!("{k}.gone")),
+    }
+}
+
+/// The name a deleted container is renamed to: the first spare `.gone`
+/// name whose leftover is gone (or was never there). A leftover another
+/// program still holds ([`is_transient_rename_error`]) is stepped past;
+/// the containers sweep removes held leftovers later, as it does any
+/// `.gone` folder. Coordination with #4322, which carries the same
+/// stepped-name handling for staging folders: this is the delete half
+/// landed here so the two do not grow competing fallbacks.
+fn free_gone_name(dir: &Path) -> PathBuf {
+    (0..SPARE_GONE_NAMES)
+        .map(|k| gone_candidate(dir, k))
+        .find(|candidate| match std::fs::remove_dir_all(candidate) {
+            Ok(()) => true,
+            Err(e) => !is_transient_rename_error(&e),
+        })
+        .unwrap_or_else(|| gone_candidate(dir, 0))
+}
+
 /// Renames `from` to `to` with `rename`, retrying a refused attempt after
 /// [`RENAME_DELAY`] until [`RENAME_WAIT`] has passed, then giving the last
 /// error back. The commit is one directory rename, and on Windows a folder
@@ -332,9 +361,23 @@ fn rename_with_retry(
 fn rename_retry(
     wait: Duration,
     delay: Duration,
-    mut attempt: impl FnMut() -> std::io::Result<()>,
+    attempt: impl FnMut() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let started = Instant::now();
+    rename_retry_clocked(wait, delay, attempt, Instant::now, std::thread::sleep)
+}
+
+/// [`rename_retry`] with its clock and sleep given: the deadline test
+/// drives a fake clock, so expiry never depends on how the test thread
+/// was scheduled (a deschedule after the first refused attempt could
+/// otherwise read as expiry after one call).
+fn rename_retry_clocked(
+    wait: Duration,
+    delay: Duration,
+    mut attempt: impl FnMut() -> std::io::Result<()>,
+    now: impl Fn() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) -> std::io::Result<()> {
+    let started = now();
     let mut pause = delay;
     loop {
         match attempt() {
@@ -342,31 +385,34 @@ fn rename_retry(
             Err(e) => {
                 // Permanent failures (target exists, path too long) fail
                 // now: retrying them only stalls every other save behind
-                // the saves lock for the full wait. Access-denied counts
-                // as transient here (below): it is also how a watcher
-                // hold surfaces, and code alone cannot tell a sharing
-                // denial from an ACL denial — a genuinely denied save
-                // pays the bounded wait once under the lock.
+                // the saves lock for the full wait. On Windows an access
+                // denial counts as transient here (below): it is also how
+                // a watcher hold surfaces, and the code alone cannot tell
+                // a sharing denial from an ACL denial — a genuinely
+                // denied save pays the bounded wait once under the lock.
                 if !is_transient_rename_error(&e) {
                     return Err(e);
                 }
-                let elapsed = started.elapsed();
+                let elapsed = now().checked_duration_since(started).unwrap_or(Duration::ZERO);
                 if elapsed >= wait {
                     return Err(e);
                 }
-                std::thread::sleep(pause.min(wait - elapsed));
+                sleep(pause.min(wait - elapsed));
                 pause = (pause * 2).min(Duration::from_millis(100));
             }
         }
     }
 }
 
-/// Whether a refused rename is worth retrying: Windows sharing/lock
-/// violations (5 access denied, 32 sharing, 33 lock) and
-/// `PermissionDenied` generally.
+/// Whether a refused rename is worth retrying. On Windows a watcher or
+/// indexer holding the folder surfaces as access denied (5), sharing
+/// violation (32) or lock violation (33); those numbers are Windows
+/// values only — off Windows they are unrelated errno values (EIO,
+/// EPIPE, EDOM) and a permission failure is a permanent EACCES/EPERM,
+/// so nothing is retryable there and the rename fails at once instead
+/// of stalling every other save behind the saves lock for the wait.
 fn is_transient_rename_error(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::PermissionDenied
-        || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// Writes version `number` of the container in `dir` and commits it.
@@ -470,7 +516,10 @@ fn save_copy_fallback_checks_all_unlinked_blobs_before_writing() {
 
 /// The committing rename is retried while a watcher holds the staged
 /// directory, and the last error comes back once the wait is over.
+/// Windows only: off Windows no rename error is classified transient
+/// (see `is_transient_rename_error`), which the next test pins.
 #[cfg(test)]
+#[cfg(windows)]
 #[test]
 fn the_committing_rename_is_retried_until_it_succeeds_and_then_propagates_the_error() {
     let mut calls = 0;
@@ -484,15 +533,6 @@ fn the_committing_rename_is_retried_until_it_succeeds_and_then_propagates_the_er
     })
     .unwrap();
     assert_eq!(calls, 4);
-
-    let mut calls = 0;
-    let error = rename_retry(Duration::from_millis(25), Duration::from_millis(10), || {
-        calls += 1;
-        Err::<(), std::io::Error>(std::io::ErrorKind::PermissionDenied.into())
-    })
-    .unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-    assert!(calls >= 2, "the rename was attempted {calls} times");
 
     // A permanent error (here: not found) is not retried — the save
     // fails at once instead of stalling every other save behind the lock.
@@ -544,6 +584,59 @@ fn the_committing_rename_is_retried_until_it_succeeds_and_then_propagates_the_er
     assert_eq!(calls, 3);
     assert!(root.join("v1").is_dir());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Expiry is decided on the injected clock alone: attempts at elapsed
+/// 0 and 10 ms sleep under the 25 ms wait, the attempt at elapsed 25 ms
+/// returns the last error -- three calls however the test thread was
+/// scheduled (the wall-clock version of this case could read expiry
+/// after a single call if the worker was descheduled first).
+#[cfg(test)]
+#[cfg(windows)]
+#[test]
+fn rename_retry_expiry_follows_the_injected_clock() {
+    use std::cell::Cell;
+    let clock = Cell::new(Instant::now());
+    let mut calls = 0;
+    let error = rename_retry_clocked(
+        Duration::from_millis(25),
+        Duration::from_millis(10),
+        || {
+            calls += 1;
+            Err::<(), std::io::Error>(std::io::ErrorKind::PermissionDenied.into())
+        },
+        || clock.get(),
+        |d| clock.set(clock.get() + d),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(calls, 3);
+}
+
+/// Off Windows nothing is transient: the Windows numbers 5/32/33 are
+/// unrelated errno values there (EIO/EPIPE/EDOM), and a permission
+/// failure is permanent, so every refused rename fails at once.
+#[cfg(test)]
+#[cfg(not(windows))]
+#[test]
+fn rename_errors_are_never_retried_off_windows() {
+    for error in [
+        std::io::ErrorKind::PermissionDenied.into(),
+        std::io::Error::from_raw_os_error(5),
+        std::io::Error::from_raw_os_error(32),
+        std::io::Error::from_raw_os_error(33),
+    ] {
+        let raw = error.raw_os_error();
+        let mut calls = 0;
+        let got = rename_retry(Duration::from_secs(2), Duration::from_millis(10), || {
+            calls += 1;
+            Err::<(), std::io::Error>(std::io::Error::from_raw_os_error(raw.unwrap_or(0)))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1, "raw {raw:?} must not be retried off Windows");
+        assert_eq!(got.raw_os_error(), raw);
+        let _ = error;
+    }
 }
 
 /// The containers under a provider's root, by exact name; containers in
@@ -1022,8 +1115,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         Ok(None) => return S_OK,
         Err(e) => return io_error(&dir, &e),
     }
-    let gone = dir.with_extension("gone");
-    let _ = std::fs::remove_dir_all(&gone);
+    let gone = free_gone_name(&dir);
     step();
     match rename_with_retry(&dir, &gone, |from, to| std::fs::rename(from, to)) {
         Ok(()) => {}
@@ -1567,6 +1659,37 @@ mod crash_tests {
         let blobs = read(&c, None).unwrap();
         let text = |(n, d): (String, Vec<u8>)| (n, String::from_utf8(d).unwrap());
         Some((display, blobs.into_iter().map(text).collect()))
+    }
+
+    /// A `.gone` leftover another program still holds (open with no
+    /// sharing) must not fail the delete: the container steps past it
+    /// to the next spare name and is removed there; the held leftover
+    /// stays for the containers sweep. On POSIX the held folder is
+    /// unlinkable despite the open handle, so the delete simply reuses
+    /// its name -- either way it succeeds and the container is gone.
+    #[test]
+    fn a_delete_whose_gone_folder_stays_held_does_not_fail() {
+        let root = scratch("held-gone");
+        assert_eq!(update(&root, "one", &[("a", Some("old a"))]), S_OK);
+        let dir = container_dir(&root, "Slot");
+        let gone = dir.with_extension("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(gone.join("held"), b"stuck").unwrap();
+        #[cfg(windows)]
+        let _held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(gone.join("held"))
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        let _held: Option<()> = None;
+        assert_eq!(delete(&root, "Slot"), S_OK);
+        assert_eq!(state(&root), None);
+        drop(_held);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn old_state() -> Option<(String, Vec<(String, String)>)> {
