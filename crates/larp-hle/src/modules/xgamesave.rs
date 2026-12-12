@@ -308,8 +308,8 @@ fn stage_kept(
     Ok(())
 }
 
-/// How long the committing rename is retried (see [`rename_with_retry`]),
-/// and how long a refused attempt waits before the next.
+/// How long a committing or deleting rename is retried (see
+/// [`rename_with_retry`]), and how long a refused attempt waits first.
 const RENAME_WAIT: Duration = Duration::from_secs(2);
 const RENAME_DELAY: Duration = Duration::from_millis(10);
 
@@ -341,7 +341,9 @@ fn first_free(mut candidates: impl Iterator<Item = PathBuf>) -> Option<PathBuf> 
 /// The name a deleted container is renamed to: the first spare `.gone`
 /// name whose leftover is gone (or was never there). A leftover still
 /// blocked is stepped past; the containers sweep removes held leftovers
-/// later, as it does any `.gone` folder.
+/// later, as it does any `.gone` folder. If every spare name is blocked,
+/// the base name is returned anyway and the caller's rename retry
+/// decides (bounded by [`RENAME_WAIT`]).
 fn free_gone_name(dir: &Path) -> PathBuf {
     first_free((0..SPARE_GONE_NAMES).map(|k| gone_candidate(dir, k)))
         .unwrap_or_else(|| gone_candidate(dir, 0))
@@ -363,7 +365,9 @@ fn staged_candidate(dir: &Path, number: u64, k: u32) -> PathBuf {
 /// [`free_gone_name`] steps past a held `.gone` leftover. A `v<N>.new`
 /// folder a failed commit left behind and another program still holds
 /// must not fail every later save of this container; `current` cleans
-/// leftover staging folders up once nothing holds them.
+/// leftover staging folders up once nothing holds them. If every spare
+/// name is blocked, the plain staging name is returned anyway and the
+/// commit's own writes/rename decide.
 fn free_staged_name(dir: &Path, number: u64) -> PathBuf {
     first_free((0..SPARE_STAGED_NAMES).map(|k| staged_candidate(dir, number, k)))
         .unwrap_or_else(|| staged_candidate(dir, number, 0))
