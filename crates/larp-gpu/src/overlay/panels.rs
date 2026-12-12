@@ -15,6 +15,11 @@ pub enum Part {
 /// Each part's start variable and key in the menu's file.
 pub const PARTS: [(Part, &str); 1] = [(Part::SmallDetail, "panel_small_detail")];
 
+/// The words that hide a panel part: one shared list for both readers
+/// (`hidden()` at start, `set()` from the menu's file) and their tests,
+/// so the two paths cannot drift apart on a word.
+const OFF_WORDS: [&str; 4] = ["0", "off", "false", "no"];
+
 const UNREAD: u32 = u32::MAX;
 /// The hidden parts, a bit each ([`UNREAD`] until the start was read).
 static HIDDEN: AtomicU32 = AtomicU32::new(UNREAD);
@@ -78,7 +83,7 @@ fn hidden() -> u32 {
     }
     let read = PARTS.iter().fold(0, |acc, (part, key)| match var(key) {
         Some(v)
-            if larp_core::switch::match_word(&v, &["0", "off", "false", "no"]).is_some() =>
+            if larp_core::switch::match_word(&v, &OFF_WORDS).is_some() =>
         {
             acc | 1 << *part as u32
         }
@@ -151,11 +156,7 @@ pub fn set(key: &str, value: &str) -> bool {
             let Some(&(part, _)) = PARTS.iter().find(|(_, k)| *k == key) else { return false };
             let bit = 1 << part as u32;
             let now = hidden();
-            let hide = larp_core::switch::match_word(
-                value,
-                &["0", "off", "false", "no"],
-            )
-            .is_some();
+            let hide = larp_core::switch::match_word(value, &OFF_WORDS).is_some();
             let _ = HIDDEN.compare_exchange(
                 now,
                 if hide { now | bit } else { now & !bit },
@@ -197,13 +198,13 @@ mod tests {
             "no", "NO", "No", "nO",
         ] {
             assert!(
-                larp_core::switch::match_word(value, &["0", "off", "false", "no"]).is_some(),
+                larp_core::switch::match_word(value, &OFF_WORDS).is_some(),
                 "{value:?} should hide the part"
             );
         }
         for value in ["", "1", "on", "true", "yes"] {
             assert!(
-                larp_core::switch::match_word(value, &["0", "off", "false", "no"]).is_none(),
+                larp_core::switch::match_word(value, &OFF_WORDS).is_none(),
                 "{value:?} should show the part"
             );
         }
