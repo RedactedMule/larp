@@ -337,7 +337,12 @@ fn free_gone_name(dir: &Path) -> PathBuf {
         .map(|k| gone_candidate(dir, k))
         .find(|candidate| match std::fs::remove_dir_all(candidate) {
             Ok(()) => true,
-            Err(e) => !is_transient_rename_error(&e),
+            // Missing is free. Anything else blocking the name -- held
+            // open, a stray regular file, access denied -- steps past
+            // it: renaming onto it would fail the same way every time.
+            // A plain file is removed first so its name stays usable.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => std::fs::remove_file(candidate).is_ok(),
         })
         .unwrap_or_else(|| gone_candidate(dir, 0))
 }
@@ -1693,6 +1698,20 @@ mod crash_tests {
         assert_eq!(delete(&root, "Slot"), S_OK);
         assert_eq!(state(&root), None);
         drop(_held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same blocker as a plain file at the `.gone` name: removing
+    /// it as a directory fails, so the name must be stepped past (or
+    /// the file removed) instead of failing every later delete.
+    #[test]
+    fn a_delete_whose_gone_name_is_a_file_does_not_fail() {
+        let root = scratch("file-gone");
+        assert_eq!(update(&root, "one", &[("a", Some("old a"))]), S_OK);
+        let dir = container_dir(&root, "Slot");
+        std::fs::write(dir.with_extension("gone"), b"stray").unwrap();
+        assert_eq!(delete(&root, "Slot"), S_OK);
+        assert_eq!(state(&root), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
