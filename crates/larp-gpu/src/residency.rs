@@ -97,19 +97,16 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
 
 const MIN_DEFAULT_LOCAL_BUDGET_BYTES: u64 = 7 << 30;
 
-fn flag_setting(value: Option<&std::ffi::OsStr>) -> Option<bool> {
-    let value = value?;
-    let Some(value) = value.to_str() else { return Some(true) };
-    let value = value.trim();
-    if value.is_empty() {
-        return None;
-    }
-    Some(
-        value != "0"
-            && !value.eq_ignore_ascii_case("off")
-            && !value.eq_ignore_ascii_case("false")
-            && !value.eq_ignore_ascii_case("no"),
-    )
+/// The explicit `LARP_RESIDENCY_PRIORITY` override, read once through
+/// the shared three-state switch parser (`larp_core::switch::asked`):
+/// on/off words are `Some`, unset/empty/unknown (a typo included) and
+/// non-text values are `None`, so the budget default stays in effect
+/// rather than an unrecognized word forcing residency on below the
+/// gate. Cached here because `enabled` may be asked before the host
+/// (and the budget) exists, and the shared reader warns per call.
+fn residency_override() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| larp_core::switch::asked("LARP_RESIDENCY_PRIORITY"))
 }
 
 fn default_enabled_for_local_budget(budget: Option<u64>) -> bool {
@@ -128,7 +125,7 @@ pub(crate) fn enabled() -> bool {
     if let Some(on) = ON.get() {
         return *on;
     }
-    let override_setting = flag_setting(std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref());
+    let override_setting = residency_override();
     // Do not cache a pre-host answer: the budget is not available until the
     // D3D12 host is published. Unknown budget defaults conservatively to off.
     if crate::host::host_if_initialized().is_none() {
@@ -274,21 +271,30 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
     use super::{
-        Priority, counts, enabled_for_local_budget, flag_on, flag_setting, for_texture_flags,
-        set_heap, set_resource,
+        Priority, counts, enabled_for_local_budget, flag_on, for_texture_flags, set_heap,
+        set_resource,
     };
 
     #[test]
     fn env_flag_parses_explicit_overrides_and_empty_means_default() {
-        assert_eq!(flag_setting(None), None);
-        assert_eq!(flag_setting(Some(OsStr::new(""))), None);
-        assert_eq!(flag_setting(Some(OsStr::new("  "))), None);
-        assert_eq!(flag_setting(Some(OsStr::new("1"))), Some(true));
-        assert_eq!(flag_setting(Some(OsStr::new("on"))), Some(true));
-        assert_eq!(flag_setting(Some(OsStr::new("true"))), Some(true));
+        // Through the shared three-state reader (`asked_in`): on/off
+        // words are explicit, unset/empty/unknown are the budget default.
+        let setting = |v: Option<&str>| {
+            larp_core::switch::asked_in("LARP_RESIDENCY_PRIORITY", v.map(OsStr::new))
+        };
+        assert_eq!(setting(None), None);
+        assert_eq!(setting(Some("")), None);
+        assert_eq!(setting(Some("  ")), None);
+        assert_eq!(setting(Some("1")), Some(true));
+        assert_eq!(setting(Some("on")), Some(true));
+        assert_eq!(setting(Some("true")), Some(true));
+        assert_eq!(setting(Some("\"off\"")), Some(false));
         for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse "] {
-            assert_eq!(flag_setting(Some(OsStr::new(off))), Some(false), "{off:?} should disable residency priorities");
+            assert_eq!(setting(Some(off)), Some(false), "{off:?} should disable residency priorities");
         }
+        // An unrecognized word is not an override: the budget gate keeps
+        // deciding instead of a typo forcing residency on.
+        assert_eq!(setting(Some("treu")), None);
     }
 
     #[test]
