@@ -28,8 +28,8 @@
 //! Enabled by default only when the effective DXGI local-memory budget is at
 //! least 7 GiB. Set `LARP_RESIDENCY_PRIORITY` to an on word (`1`, `on`,
 //! `true`, `yes`) to force it on, or an off word (`0`, `off`, `false`, `no`)
-//! to force it off for A/B testing; any other value warns and leaves the
-//! budget default in effect.
+//! to force it off for A/B testing; any other non-empty value warns and
+//! leaves the budget default in effect.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
