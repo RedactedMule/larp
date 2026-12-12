@@ -1937,7 +1937,8 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     retire_release_payload(1, bytes, [object]);
 }
 
-fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usize, object: Vec<T>) {
+/// Retire a release-only batch after in-flight submissions, charging each item to the reaper.
+pub(crate) fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usize, object: Vec<T>) {
     debug_assert_eq!(entries, object.len());
     retire_release_payload(object.len(), bytes, object.into_iter());
 }
@@ -8679,7 +8680,7 @@ fn late_helper() {
             line.poke = false;
         }
         let _zone = larp_tracy::zone!("queues looked at after a landing");
-        crate::queue::release_held(false, crate::queue::Releaser::Helper);
+        crate::queue::release_held(crate::queue::Releaser::Helper);
     }
 }
 
