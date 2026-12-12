@@ -1371,13 +1371,27 @@ fn switch_on(name: &str, v: &str) -> bool {
 
 /// Whether a switch is on from the environment, trying `darner` only when
 /// `larp` is not set at all (an explicitly set `LARP_*`, even off or
-/// non-text, wins). Reads through the shared [`larp_core::switch::on`], so
-/// unknown words warn and read as on.
+/// non-text, wins). Each variable is read once and the value already read
+/// decides, through the shared [`larp_core::switch::value_on`], so unknown
+/// words warn and read as on.
 fn env_switch_on(larp: &str, darner: &str) -> bool {
-    if std::env::var_os(larp).is_some() {
-        larp_core::switch::on(larp)
-    } else if std::env::var_os(darner).is_some() {
-        larp_core::switch::on(darner)
+    let larp_value = std::env::var_os(larp);
+    let darner_value = std::env::var_os(darner);
+    env_switch_on_values(larp, larp_value.as_deref(), darner, darner_value.as_deref())
+}
+
+/// [`env_switch_on`] of values already read: a set `larp` value decides on
+/// its own, and `darner` is consulted only when `larp` is unset.
+fn env_switch_on_values(
+    larp: &str,
+    larp_value: Option<&std::ffi::OsStr>,
+    darner: &str,
+    darner_value: Option<&std::ffi::OsStr>,
+) -> bool {
+    if let Some(value) = larp_value {
+        larp_core::switch::value_on(larp, Some(value))
+    } else if let Some(value) = darner_value {
+        larp_core::switch::value_on(darner, Some(value))
     } else {
         false
     }
@@ -1463,8 +1477,8 @@ fn store() -> &'static Mutex<LiveStore> {
         let profile = load_profile(&mut raw_text, &mut custom);
         let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
             switch_on("LARP_KEYBOARD_DRIVING", v)
-        } else if std::env::var_os("LARP_KEYBOARD_DRIVING").is_some() {
-            larp_core::switch::on("LARP_KEYBOARD_DRIVING")
+        } else if let Some(value) = std::env::var_os("LARP_KEYBOARD_DRIVING") {
+            larp_core::switch::value_on("LARP_KEYBOARD_DRIVING", Some(&value))
         } else {
             // Preserve the resolved option if the user later changes profile or rebinds a key.
             let on = profile == Profile::Classic;
@@ -4595,6 +4609,41 @@ mod tests {
                 "{word:?} (unknown) should read as on under the shared switch policy"
             );
         }
+    }
+
+    #[test]
+    fn an_explicit_larp_value_wins_over_darner_while_unset_larp_falls_back() {
+        use std::ffi::OsStr;
+        // The selection contract `env_switch_on` applies: an explicitly set
+        // `LARP_*` -- even empty, off, or not text at all -- wins over
+        // `DARNER_*`; only an unset `LARP_*` falls back to it.
+        for larp_value in ["", "0", "off"] {
+            assert!(
+                !env_switch_on_values(
+                    "LARP_X",
+                    Some(OsStr::new(larp_value)),
+                    "DARNER_X",
+                    Some(OsStr::new("1"))
+                ),
+                "set LARP_X={larp_value:?} must win over DARNER_X=1"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(
+                !env_switch_on_values(
+                    "LARP_X",
+                    Some(OsStr::from_bytes(&[0xFF])),
+                    "DARNER_X",
+                    Some(OsStr::new("1"))
+                ),
+                "non-text LARP_X must win over DARNER_X=1"
+            );
+        }
+        assert!(env_switch_on_values("LARP_X", None, "DARNER_X", Some(OsStr::new("1"))));
+        assert!(!env_switch_on_values("LARP_X", None, "DARNER_X", Some(OsStr::new("0"))));
+        assert!(!env_switch_on_values("LARP_X", None, "DARNER_X", None));
     }
 
     /// A controls.ini in UTF-16 (PowerShell 5's `>` and `Out-File`, Notepad's
