@@ -63,6 +63,67 @@ class LocaleCheckTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Duplicate key at root: messages", result.stdout)
 
+    def test_word_internal_question_mark_in_english_fails(self):
+        # en.json must not exempt itself: a corrupted English value is
+        # still corruption (previously `?` in en skipped the check).
+        result = run_check({"en.json": {"messages": {"hello": "The driver?s memory"}}})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("word-internal", result.stdout)
+
+    def test_consecutive_question_marks_fail(self):
+        result = run_check({"en.json": EN, "de.json": {"messages": {"hello": "????"}}})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = run_check({"en.json": EN, "de.json": {"messages": {"hello": "op??es"}}})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_trailing_question_mark_without_english_question_fails(self):
+        result = run_check({"en.json": EN, "de.json": {"messages": {"hello": "Qualität?"}}})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_name_corruption_fails(self):
+        result = run_check(
+            {"en.json": EN, "de.json": {"name": "Fran?ais", "messages": {"hello": "Hallo"}}}
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_replacement_character_and_c1_and_surrogate_fail(self):
+        for bad in ["Hallo\ufffd", "Hallo\u0085", "Hallo\u009f"]:
+            result = run_check({"en.json": EN, "de.json": {"messages": {"hello": bad}}})
+            self.assertNotEqual(result.returncode, 0, repr(bad) + result.stdout + result.stderr)
+        result = run_check({"en.json": EN, "de.json": '{"messages": {"hello": "\\ud800"}}'})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("surrogate", result.stdout)
+
+    def test_empty_whitespace_and_nonstring_values_fail(self):
+        for bad in ["", "   ", 5, None]:
+            result = run_check({"en.json": EN, "de.json": {"messages": {"hello": bad}}})
+            self.assertNotEqual(result.returncode, 0, repr(bad) + result.stdout + result.stderr)
+
+    def test_valid_question_marks_pass(self):
+        # Sentence-final '?' matching an English '?' (incl. inverted-¿
+        # and spaced forms), and a fullwidth '？' with no English '?'.
+        en = {"messages": {"q": "Reset?"}}
+        for good in ["Zurücksetzen?", "¿Cómo?", "Really ?"]:
+            result = run_check({"en.json": en, "de.json": {"messages": {"q": good}}})
+            self.assertEqual(result.returncode, 0, good + result.stdout + result.stderr)
+        result = run_check({"en.json": EN, "de.json": {"messages": {"hello": "Hallo？"}}})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_missing_locales_or_english_or_empty_messages_fail(self):
+        result = run_check({})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = run_check({"de.json": {"messages": {"hello": "Hallo"}}})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = run_check({"en.json": EN, "de.json": {"messages": {}}})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_newline_in_key_cannot_forge_workflow_commands(self):
+        result = run_check(
+            {"en.json": EN, "de.json": {"messages": {"a\n::warning::INJECTED": ""}}}
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("\n::warning::", result.stdout)
+
     def test_parse_failure_fails(self):
         result = run_check({"en.json": EN, "zz_broken.json": "{not json"})
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
