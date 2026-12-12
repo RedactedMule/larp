@@ -83,6 +83,18 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
 
+fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_none_or(|v| {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        })
+}
+
 const MIN_DEFAULT_LOCAL_BUDGET_BYTES: u64 = 7 << 30;
 
 fn flag_setting(value: Option<&std::ffi::OsStr>) -> Option<bool> {
@@ -262,8 +274,8 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
     use super::{
-        Priority, counts, enabled_for_local_budget, flag_setting, for_texture_flags, set_heap,
-        set_resource,
+        Priority, counts, enabled_for_local_budget, flag_on, flag_setting, for_texture_flags,
+        set_heap, set_resource,
     };
 
     #[test]
