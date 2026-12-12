@@ -1334,12 +1334,28 @@ fn sync_atomics(s: &LiveStore) {
     STORE_INIT.store(true, Ordering::Release);
 }
 
-/// Whether a switch value from the environment or `controls.ini` is on:
-/// `1`, `on`, `true` or `yes`, ignoring case and surrounding whitespace —
-/// the words the settings layer maps onto an on/off row, so a value it
-/// fixed in the menu is read the same way here.
-fn switch_on(v: &str) -> bool {
-    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+/// Whether an already-read switch value (`controls.ini`) is on, under the
+/// shared [`larp_core::switch`] policy: `1`/`on`/`true`/`yes` are on,
+/// `0`/`off`/`false`/`no`/empty are off, and any other value is on with a
+/// warning (never silently off), so a typo fails visibly like every other
+/// `LARP_*` switch. `name` is the matching environment variable, used only
+/// for that warning.
+fn switch_on(name: &str, v: &str) -> bool {
+    larp_core::switch::value_on(name, Some(std::ffi::OsStr::new(v)))
+}
+
+/// Whether a switch is on from the environment, trying `darner` only when
+/// `larp` is not set at all (an explicitly set `LARP_*`, even off or
+/// non-text, wins). Reads through the shared [`larp_core::switch::on`], so
+/// unknown words warn and read as on.
+fn env_switch_on(larp: &str, darner: &str) -> bool {
+    if std::env::var_os(larp).is_some() {
+        larp_core::switch::on(larp)
+    } else if std::env::var_os(darner).is_some() {
+        larp_core::switch::on(darner)
+    } else {
+        false
+    }
 }
 
 fn store() -> &'static Mutex<LiveStore> {
@@ -1351,12 +1367,8 @@ fn store() -> &'static Mutex<LiveStore> {
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.05)
             .unwrap_or(1.0);
-        let mut invert_y = std::env::var("LARP_MOUSE_INVERT_Y")
-            .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
-            .is_ok_and(|v| switch_on(&v));
-        let mut wheel_inv = std::env::var("LARP_WHEEL_SCROLL_INVERT")
-            .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
-            .is_ok_and(|v| switch_on(&v));
+        let mut invert_y = env_switch_on("LARP_MOUSE_INVERT_Y", "DARNER_MOUSE_INVERT_Y");
+        let mut wheel_inv = env_switch_on("LARP_WHEEL_SCROLL_INVERT", "DARNER_WHEEL_SCROLL_INVERT");
         let mut auto_center = default_vehicle_auto_center();
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
@@ -1408,10 +1420,10 @@ fn store() -> &'static Mutex<LiveStore> {
             }
         }
         if let Some(v) = custom.get("invert_y") {
-            invert_y = switch_on(v);
+            invert_y = switch_on("LARP_MOUSE_INVERT_Y", v);
         }
         if let Some(v) = custom.get("wheel_invert") {
-            wheel_inv = switch_on(v);
+            wheel_inv = switch_on("LARP_WHEEL_SCROLL_INVERT", v);
         }
         if let Some(v) = custom.get("vehicle_auto_center")
             && let Some(mode) = AutoCenterMode::parse(v)
@@ -1424,11 +1436,10 @@ fn store() -> &'static Mutex<LiveStore> {
             enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
         }
         let profile = load_profile(&mut raw_text, &mut custom);
-        let on_off = |v: &str| switch_on(v);
         let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
-            on_off(v)
-        } else if let Ok(v) = std::env::var("LARP_KEYBOARD_DRIVING") {
-            switch_on(&v)
+            switch_on("LARP_KEYBOARD_DRIVING", v)
+        } else if std::env::var_os("LARP_KEYBOARD_DRIVING").is_some() {
+            larp_core::switch::on("LARP_KEYBOARD_DRIVING")
         } else {
             // Preserve the resolved option if the user later changes profile or rebinds a key.
             let on = profile == Profile::Classic;
@@ -1445,8 +1456,8 @@ fn store() -> &'static Mutex<LiveStore> {
         };
         let lmb_melee = custom
             .get("lmb_melee")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("LARP_LMB_MELEE").is_ok_and(|v| on_off(v.trim())));
+            .map(|v| switch_on("LARP_LMB_MELEE", v))
+            .unwrap_or_else(|| larp_core::switch::on("LARP_LMB_MELEE"));
         let ads_sens = custom
             .get("ads_sensitivity")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1463,14 +1474,12 @@ fn store() -> &'static Mutex<LiveStore> {
             .clamp(0.1, 0.95);
         let flight_mouse = custom
             .get("flight_mouse")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("LARP_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
+            .map(|v| switch_on("LARP_FLIGHT_MOUSE", v))
+            .unwrap_or_else(|| larp_core::switch::on("LARP_FLIGHT_MOUSE"));
         let wheel_radial_panels = custom
             .get("wheel_radial_panels")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| {
-                std::env::var("LARP_WHEEL_RADIAL_PANELS").is_ok_and(|v| on_off(v.trim()))
-            });
+            .map(|v| switch_on("LARP_WHEEL_RADIAL_PANELS", v))
+            .unwrap_or_else(|| larp_core::switch::on("LARP_WHEEL_RADIAL_PANELS"));
         let drag_range = custom
             .get("stick_drag_range")
             .and_then(|v| v.parse::<f32>().ok())
@@ -4214,12 +4223,22 @@ mod tests {
     #[test]
     fn switch_values_take_1_on_true_and_yes_as_on() {
         // The environment and `controls.ini` readers for invert_y,
-        // wheel_invert and keyboard_driving all take these words.
+        // wheel_invert and keyboard_driving all take these words, through
+        // the shared `larp_core::switch` parser.
         for word in ["1", "on", "ON", "true", "True", "yes", "YES", " on ", "1 "] {
-            assert!(switch_on(word), "{word:?} should be on");
+            assert!(switch_on("LARP_TEST", word), "{word:?} should be on");
         }
-        for word in ["0", "off", "OFF", "false", "no", "", "2", "garbage"] {
-            assert!(!switch_on(word), "{word:?} should be off");
+        for word in ["0", "off", "OFF", "false", "no", "", " off "] {
+            assert!(!switch_on("LARP_TEST", word), "{word:?} should be off");
+        }
+        // The shared contract: an unknown word is on (with a warning), not
+        // silently off, so a typo such as `LARP_KEYBOARD_DRIVING=maybe`
+        // fails visibly here exactly as it does for other switches.
+        for word in ["2", "garbage", "maybe"] {
+            assert!(
+                switch_on("LARP_TEST", word),
+                "{word:?} (unknown) should read as on under the shared switch policy"
+            );
         }
     }
 
