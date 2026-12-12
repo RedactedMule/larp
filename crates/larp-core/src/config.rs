@@ -10,23 +10,36 @@ use crate::policy::ensure_outside_repo;
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
-    /// The user's dump of the title (`LARP_GAME_DIR`).
+    /// The user's dump of the title (`LARP_GAME_DIR`, alias
+    /// `VICTORY_GAME_DIR`).
     pub game_dir: Option<PathBuf>,
-    /// Root for all derived data (`LARP_CACHE_DIR`). Always outside the
-    /// repository.
+    /// Root for all derived data (`LARP_CACHE_DIR`, alias
+    /// `VICTORY_CACHE_DIR`). Always outside the repository.
     pub cache_dir: PathBuf,
     /// What titles write and must keep, persistent local storage
-    /// (`LARP_DATA_DIR`). Never inside the cache, which may be deleted at
-    /// any time.
+    /// (`LARP_DATA_DIR`, alias `VICTORY_DATA_DIR`). Never inside the cache,
+    /// which may be deleted at any time.
     pub data_dir: PathBuf,
 }
 
 impl Config {
     /// Loads configuration from the environment.
+    ///
+    /// Each folder takes its `LARP_*` variable first; the matching
+    /// `VICTORY_*` name (the names the VIrage harness drives a
+    /// Victory-compatible host with) is an alias, read only when the
+    /// `LARP_*` name is unset — an empty primary counts as unset, as
+    /// [`env_path`] reads it. `LARP_*` therefore wins whenever both are set.
     pub fn load() -> Result<Self> {
-        let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
-        let data_dir = env_path("LARP_DATA_DIR").map_or_else(default_data_dir, Ok)?;
-        Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
+        let cache_dir = env_path_aliased("LARP_CACHE_DIR", "VICTORY_CACHE_DIR")
+            .map_or_else(|| default_dir("cache"), Ok)?;
+        let data_dir = env_path_aliased("LARP_DATA_DIR", "VICTORY_DATA_DIR")
+            .map_or_else(default_data_dir, Ok)?;
+        Ok(Config {
+            game_dir: env_path_aliased("LARP_GAME_DIR", "VICTORY_GAME_DIR"),
+            cache_dir,
+            data_dir,
+        })
     }
 
     /// Returns `<cache>/<sub>`, creating it, after checking that it is outside the source tree.
@@ -81,6 +94,37 @@ fn unquoted(value: &str) -> &str {
 /// `None` when unset, or empty once its spaces and quotes are gone.
 pub fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).and_then(|v| env_path_value(&v))
+}
+
+/// The path of `primary`, or of its alias `alias` when `primary` is unset
+/// (or empty once its spaces and quotes are gone, as [`env_path`] reads it):
+/// the `LARP_*` name wins over the `VICTORY_*` alias whenever both are set.
+pub fn env_path_aliased(primary: &str, alias: &str) -> Option<PathBuf> {
+    let primary_path = std::env::var_os(primary).and_then(|v| env_path_value(&v));
+    if primary_path.is_some() {
+        return primary_path;
+    }
+    let alias_path = std::env::var_os(alias).and_then(|v| env_path_value(&v));
+    if let Some(path) = &alias_path {
+        // Visible, not silent: a stray VICTORY_* in the shell pointing
+        // saves/settings at the other tree must be diagnosable from the
+        // log alone ("my saves are gone" otherwise).
+        tracing::info!(
+            alias,
+            primary,
+            path = %path.display(),
+            "using the VICTORY_* alias: the LARP_* folder variable is unset"
+        );
+    }
+    alias_path
+}
+
+/// [`env_path_aliased`] over the given values, each read as [`env_path_value`]
+/// reads it: the primary's path, else the alias's, else none.
+fn aliased_path(primary: Option<&OsStr>, alias: Option<&OsStr>) -> Option<PathBuf> {
+    primary
+        .and_then(env_path_value)
+        .or_else(|| alias.and_then(env_path_value))
 }
 
 /// An environment value as a path: surrounding spaces and quotes go, as cmd
@@ -268,6 +312,40 @@ mod tests {
             Some(PathBuf::from(r"D:\my pso"))
         );
         assert_eq!(env_path_value(OsStr::new("\"\"")), None);
+    }
+
+    /// The `VICTORY_*` alias stands in when its `LARP_*` primary is unset,
+    /// so a harness driving the `VICTORY_*` names configures larp as it
+    /// would a Victory-compatible host.
+    #[test]
+    fn the_victory_alias_is_used_when_the_larp_name_is_unset() {
+        assert_eq!(
+            aliased_path(None, env(r"C:\victory\game")),
+            Some(PathBuf::from(r"C:\victory\game"))
+        );
+        assert_eq!(aliased_path(None, None), None);
+    }
+
+    /// Both set: the `LARP_*` primary wins, and an empty (or quotes-only)
+    /// primary is as unset, so the alias still stands in.
+    #[test]
+    fn the_larp_name_wins_over_the_victory_alias() {
+        assert_eq!(
+            aliased_path(env(r"D:\larp\game"), env(r"C:\victory\game")),
+            Some(PathBuf::from(r"D:\larp\game"))
+        );
+        for empty in ["", "   ", "\"\""] {
+            assert_eq!(
+                aliased_path(env(empty), env(r"C:\victory\game")),
+                Some(PathBuf::from(r"C:\victory\game")),
+                "primary {empty:?}"
+            );
+        }
+        // The alias's own spaces and quotes go, as the primary's would.
+        assert_eq!(
+            aliased_path(None, env("\"C:\\victory\\game\" ")),
+            Some(PathBuf::from(r"C:\victory\game"))
+        );
     }
 
     /// A folder of this test's own under the system's temporary folder.

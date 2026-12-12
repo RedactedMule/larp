@@ -45,8 +45,11 @@ pub enum ControlsMode {
 pub fn controls_mode() -> ControlsMode {
     static MODE: OnceLock<ControlsMode> = OnceLock::new();
     *MODE.get_or_init(|| {
+        // VICTORY_CONTROLS is the alias a Victory-compatible harness
+        // (VIrage) sets; its `keyboard` value already maps to Mnk below.
         let v = std::env::var("LARP_CONTROLS")
             .or_else(|_| std::env::var("DARNER_CONTROLS"))
+            .or_else(|_| std::env::var("VICTORY_CONTROLS"))
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
