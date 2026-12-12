@@ -1333,11 +1333,12 @@ fn corner_index_mask() -> u32 {
 }
 
 /// Whether `LARP_MESH_EDGE_FLAGS`'s value turns the edge flag on: only the
-/// literal `1`, ignoring surrounding whitespace cmd keeps (`set
-/// LARP_MESH_EDGE_FLAGS=1 && ...` stores `"1 "`). Unset, any other word, or
-/// a value that is not text reads as off.
+/// literal `1`, through the shared switch parser in `larp_core::switch`
+/// (which trims the surrounding whitespace cmd keeps -- `set
+/// LARP_MESH_EDGE_FLAGS=1 && ...` stores `"1 "` -- and warns on unknown
+/// words). Unset, any other word, or a value that is not text reads as off.
 fn mesh_edge_flags_word(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1"))
+    larp_core::switch::word_in("LARP_MESH_EDGE_FLAGS", value, &["1"]).is_some()
 }
 
 #[cfg(test)]
