@@ -126,6 +126,13 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 /// and counts the 16-pixel tiles they hold rounding up.
 const GRID: i32 = 16;
 
+/// The most tiles of [`GRID`] pixels a side of the render size has. The
+/// title's tiled lighting lists a tile as `y << 8 | x`, with nothing of `x`
+/// masked (`shaders/replace/b8f3f7979d6bbc50.compute.hlsl`, its stores at
+/// 0x1060): tile 256 of a row is listed as tile 0 of another, so past pixel
+/// 4096 no tile is lit.
+const MAX_TILES: i32 = 256;
+
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
@@ -179,6 +186,11 @@ pub fn missing(upscaler: u32, why: &str) {
     if let Some(slot) = upscaler.checked_sub(1).and_then(|i| MISSING.get(i as usize)) {
         let _ = slot.set(why.to_owned());
     }
+}
+
+/// Why `upscaler` cannot answer in this run, where [`missing`] was told.
+pub(crate) fn why_missing(upscaler: u32) -> Option<&'static str> {
+    MISSING.get(upscaler.checked_sub(1)? as usize)?.get().map(String::as_str)
 }
 
 /// Asks for a render size of `scale` of the output size (to the title's
@@ -311,10 +323,38 @@ pub fn answers() -> bool {
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// `height`: the scale taken of it ([`scaled_size`]).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let asked = f64::from(f32::from_bits(taken() as u32));
+    let scale = lit_scale(width, height, asked);
+    let size = scaled_size(width, height, scale);
+    if scale < asked {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                asked,
+                scale,
+                output = format_args!("{width}x{height}"),
+                render = format_args!("{}x{}", size.0, size.1),
+                "upscaler: the render size is held to 4096 pixels a side, the most the title's tiled lighting reaches \
+                 (said once)"
+            );
+        }
+    }
+    size
+}
+
+/// `scale`, or the largest one that keeps both sides of the render size
+/// within [`MAX_TILES`]: one scale for the two, so the picture keeps its
+/// shape.
+fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
+    let longest = f64::from(width.max(height).max(1));
+    scale.min(f64::from(MAX_TILES * GRID) / longest)
+}
+
+/// Each side `scale` of the output's, to the nearest line of the title's
+/// grid ([`GRID`]) that is not past the output's.
+fn scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -835,10 +875,13 @@ pub(crate) fn model_folder() -> Option<String> {
     })
 }
 
-/// The folder a variable of the value `value` names: none where it is not
-/// set, empty or blank.
+/// The folder a variable of the value `value` names, without the spaces
+/// and quotes cmd keeps (`set LARP_DLSS_PATH="D:\My Games\dlss"`): none where
+/// it is not set or nothing is left.
 fn folder_of(value: Option<String>) -> Option<String> {
-    value.filter(|folder| !folder.trim().is_empty())
+    value
+        .and_then(|v| larp_core::config::env_path_value(std::ffi::OsStr::new(&v)))
+        .map(|p| p.display().to_string())
 }
 
 #[cfg(test)]
@@ -849,6 +892,10 @@ fn a_variable_that_is_unset_empty_or_blank_names_no_folder() {
     }
     let named = Some(r"C:\Larp\bin\dlss".to_owned());
     assert_eq!(folder_of(named.clone()), named);
+    for value in [r#""C:\Larp\bin\dlss""#, r"C:\Larp\bin\dlss ", r#" "C:\Larp\bin\dlss" "#] {
+        assert_eq!(folder_of(Some(value.to_owned())), named, "{value:?}");
+    }
+    assert_eq!(folder_of(Some(r#""""#.to_owned())), None);
 }
 
 /// NGX's own log lines (`LARP_DLSS_LOG=1`).
@@ -891,19 +938,32 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
 }
 
 /// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
+/// Read once, at NGX's start: a value it does not know is said once.
 fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
-        }
-        Err(_) => PRESET_M,
+    let value = std::env::var("LARP_DLSS_PRESET").ok();
+    parse_preset(value.as_deref()).unwrap_or_else(|v| {
+        tracing::warn!(
+            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
+        );
+        PRESET_M
+    })
+}
+
+/// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
+/// and a number is taken as it is if NGX has it (0, its default, to 15).
+/// Unset or blank is M; anything else is the trimmed value, refused.
+fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+    let v = value.unwrap_or("").trim();
+    if v.is_empty() {
+        return Ok(PRESET_M);
+    }
+    match v.parse::<u32>() {
+        Ok(n @ 0..=15) => Ok(n),
+        Ok(_) => Err(v),
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => Ok(u32::from(c - b'A') + 1),
+            _ => Err(v),
+        },
     }
 }
 
@@ -1788,7 +1848,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter};
+    use super::{GRID, History, MAX_TILES, lit_scale, parse_negate_jitter, parse_preset, scaled_size};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1807,6 +1867,44 @@ mod tests {
     fn negate_jitter_word_ignores_case() {
         assert!(parse_negate_jitter(Some("NEGATE")));
         assert!(parse_negate_jitter(Some(" Negate\r")));
+    }
+
+    /// The render size for an output and a scale asked for.
+    fn rendered(width: i32, height: i32, scale: f64) -> (i32, i32) {
+        scaled_size(width, height, lit_scale(width, height, scale))
+    }
+
+    #[test]
+    fn a_render_size_stays_within_the_tiles_the_lighting_lists() {
+        // #6093: native at 5120x1440 was dark right of x = 4096.
+        assert_eq!(rendered(5120, 1440, 1.0), (4096, 1152));
+        assert_eq!(rendered(5120, 2880, 1.0), (4096, 2304));
+        assert_eq!(rendered(7680, 2160, 2.0 / 3.0), (4096, 1152));
+        for (width, height) in [(5120, 1440), (5120, 2160), (5120, 2880), (7680, 2160), (7680, 4320), (2160, 5120)] {
+            for scale in [1.0, 0.95, 0.81, 0.8, 0.77, 0.58, 1.0 / 3.0] {
+                let (w, h) = rendered(width, height, scale);
+                let tile = [(w - 1) / GRID, (h - 1) / GRID];
+                assert!(tile.iter().all(|&t| t < MAX_TILES), "{width}x{height} at {scale}: {w}x{h}");
+                // What the title lists for the last tile reads back as it.
+                let listed = tile[1] << 8 | tile[0];
+                assert_eq!([listed & 0xff, listed >> 8], tile);
+            }
+        }
+    }
+
+    #[test]
+    fn a_render_size_the_lighting_reaches_is_the_one_asked_for() {
+        // The sizes #6093's log has for the modes under native.
+        assert_eq!(rendered(5120, 1440, f64::from(0.77f32)), (3936, 1104));
+        assert_eq!(rendered(5120, 1440, f64::from(2.0f32 / 3.0)), (3408, 960));
+        assert_eq!(rendered(5120, 1440, f64::from(0.58f32)), (2976, 832));
+        assert_eq!(rendered(5120, 1440, 0.5), (2560, 720));
+        for (width, height) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            for scale in [1.0, 0.77, 0.5] {
+                assert_eq!(lit_scale(width, height, scale), scale);
+            }
+        }
+        assert_eq!(rendered(3840, 2160, 1.0), (3840, 2160));
     }
 
     #[test]
@@ -1845,6 +1943,27 @@ mod tests {
         assert!(history.skipped(3));
         history.evaluated(3, NGX_FAIL);
         assert!(!history.skipped(4));
+    }
+
+    #[test]
+    fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
+        // Unset or blank: M, nothing to say.
+        for value in [None, Some(""), Some("  "), Some("\t")] {
+            assert_eq!(parse_preset(value), Ok(13), "{value:?}");
+        }
+        assert_eq!(parse_preset(Some("L")), Ok(12));
+        assert_eq!(parse_preset(Some(" k ")), Ok(11));
+        assert_eq!(parse_preset(Some("13")), Ok(13));
+        assert_eq!(parse_preset(Some("0")), Ok(0));
+        assert_eq!(parse_preset(Some("15")), Ok(15));
+        // Refused, with the trimmed value for the warning: the caller asks M.
+        assert_eq!(parse_preset(Some("Z")), Err("Z"));
+        assert_eq!(parse_preset(Some(" z ")), Err("z"));
+        assert_eq!(parse_preset(Some("KL")), Err("KL"));
+        assert_eq!(parse_preset(Some("16")), Err("16"));
+        assert_eq!(parse_preset(Some("99")), Err("99"));
+        assert_eq!(parse_preset(Some("-1")), Err("-1"));
+        assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
     }
 }
 
