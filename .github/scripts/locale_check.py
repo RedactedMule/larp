@@ -21,10 +21,15 @@ def hook(pairs):
         obj[k] = v
     return obj
 def strings(v):
+    # (text, is_key) pairs: metadata keys are checked too -- a damaged
+    # field name (the last letter of "tag" replaced by U+FFFD) is
+    # corruption even with a clean value, and a reader looking for the
+    # field would miss it entirely.
     if isinstance(v, str):
-        yield v
+        yield v, False
     elif isinstance(v, dict):
-        for x in v.values():
+        for k, x in v.items():
+            yield k, True
             yield from strings(x)
     elif isinstance(v, list):
         for x in v:
@@ -98,12 +103,14 @@ for p in paths:
     for k in getattr(messages, 'dupes', []):
         print(f'::error file={esc(p)}::Duplicate key in messages: {esc(k)}')
         ok = False
-    # Every other string (tag, name, aliases, ...): any ASCII '?' is
-    # corruption there, as are the corruption markers in general.
-    for s in strings([val for name, val in data.items() if name != 'messages']):
+    # Every other string (tag, name, aliases, ...), keys included: any
+    # ASCII '?' is corruption there, as are the corruption markers.
+    meta = {name: val for name, val in data.items() if name != 'messages'}
+    for s, is_key in strings(meta):
         problems = corruption_problems(s, any_question=True)
         if problems:
-            print(f'::error file={esc(p)}::{problems[0]} in string value: {esc(ascii(s))}')
+            where = 'key' if is_key else 'string value'
+            print(f'::error file={esc(p)}::{problems[0]} in {where}: {esc(ascii(s))}')
             ok = False
             break
     is_en = os.path.basename(p) == 'en.json'

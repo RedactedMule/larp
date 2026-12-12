@@ -63,6 +63,18 @@ class LocaleCheckTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Duplicate key at root: messages", result.stdout)
 
+    def test_corruption_in_a_metadata_key_fails(self):
+        # A damaged field name is corruption even with a clean value: a
+        # reader looking for "tag" would miss the field entirely. The
+        # intact spelling is the control and passes.
+        damaged = {"ta\ufffd": "en", "messages": {"hello": "Hallo"}}
+        result = run_check({"en.json": EN, "de.json": damaged})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("U+FFFD", result.stdout)
+        intact = {"tag": "en", "messages": {"hello": "Hallo"}}
+        result = run_check({"en.json": EN, "de.json": intact})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_word_internal_question_mark_in_english_fails(self):
         # en.json must not exempt itself: a corrupted English value is
         # still corruption (previously `?` in en skipped the check).
