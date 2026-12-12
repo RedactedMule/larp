@@ -26,6 +26,7 @@ use crate::{HleExport, HleModule};
 
 pub mod mouse;
 mod haptics;
+mod keysfile;
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -965,6 +966,9 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    /// The keys file being tailed for appended taps (`keysfile`), when
+    /// `LARP_KEYS_FILE`/`VICTORY_KEYS_FILE` names one; none otherwise.
+    keys_file: Option<keysfile::Consumer>,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -1021,6 +1025,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                keys_file: keysfile::from_env(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1155,11 +1160,32 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        // The keys file's taps at this poll (`keysfile`): tailed here, in
+        // the poll, so the offset advances even while input is blocked.
+        // The taps themselves queue while blocked (their clock pauses in
+        // the consumer) and fire when input opens again; physical keys
+        // keep their expire-while-blocked semantics below. Its Enter
+        // joins the keyboard state below; its J/L deflect the virtual
+        // pad's right stick onto `typed`.
+        let (enter, right_stick) = match &mut self.keys_file {
+            Some(consumer) => {
+                consumer.tick(now, blocked);
+                (consumer.enter_active(now), consumer.right_stick(now))
+            }
+            None => (false, 0.0),
+        };
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
-        } else if !keys.is_empty() {
-            mouse::note_kbm_activity();
+        } else {
+            // VK_RETURN, scan code as the host reads it; not twice when
+            // the keyboard itself holds Enter.
+            if enter && !keys.iter().any(|k| k.virtual_key == 0x0D) {
+                keys.push(KeyState { scan_code: 0x1C, virtual_key: 0x0D, ..Default::default() });
+            }
+            if !keys.is_empty() {
+                mouse::note_kbm_activity();
+            }
         }
         if !keys.is_empty() {
             note_input(LastInput::KeyboardMouse);
@@ -1171,7 +1197,19 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let mut typed = if mapped { fallback(&keys) } else { PadState::default() };
+        // A J/L tap deflects the right stick of every pad the keyboard
+        // presses, the virtual fallback pad included (with_keys below),
+        // whether or not the keys map to pads right now: the taps exist
+        // to register as player activity on a pad.
+        if !blocked && right_stick != 0.0 {
+            typed.right_x = right_stick;
+            // A synthetic flick is player activity like a physical one:
+            // register it, so prompts and last-input see the same
+            // keyboard/mouse activity an Enter tap registers above.
+            mouse::note_kbm_activity();
+            note_input(LastInput::KeyboardMouse);
+        }
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
