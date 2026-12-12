@@ -911,6 +911,7 @@ mod residency_budget_tests {
     fn residency_budget_uses_the_lower_of_dxgi_and_launch_budgets() {
         const GIB: u64 = 1 << 30;
         assert_eq!(effective_budget(8 * GIB, 0), 8 * GIB);
+        assert_eq!(effective_budget(0, 8 * GIB), 0);
         assert_eq!(effective_budget(8 * GIB, 6 * GIB), 6 * GIB);
         assert_eq!(effective_budget(6 * GIB, 8 * GIB), 6 * GIB);
     }

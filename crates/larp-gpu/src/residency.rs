@@ -26,8 +26,10 @@
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
 //!
 //! Enabled by default only when the effective DXGI local-memory budget is at
-//! least 7 GiB. Set `LARP_RESIDENCY_PRIORITY=1` to force it on, or `0`/`off`/
-//! `false`/`no` to force it off for A/B testing.
+//! least 7 GiB. Set `LARP_RESIDENCY_PRIORITY` to an on word (`1`, `on`,
+//! `true`, `yes`) to force it on, or an off word (`0`, `off`, `false`, `no`)
+//! to force it off for A/B testing; any other value warns and leaves the
+//! budget default in effect.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -163,12 +165,16 @@ pub(crate) fn enabled() -> bool {
 /// 7.7 with the wait for the card at 98 ms, with it 26.5 fps fell only to
 /// 18 to 20 with the wait at 3 to 15 ms.
 pub(crate) fn alias_pool() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = enabled() && flag_on(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
-        tracing::info!(on, "residency: the shared alias pool's heaps at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)");
-        on
-    })
+    // Only the env flag is cached: `enabled()` is asked each time, so a
+    // call made before the host (and its budget) exists cannot latch the
+    // pool off for the rest of the run.
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    enabled()
+        && *FLAG.get_or_init(|| {
+            let flag = flag_on(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
+            tracing::info!(flag, "residency: the shared alias pool's heaps at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)");
+            flag
+        })
 }
 
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
@@ -268,14 +274,14 @@ mod tests {
         D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12CreateDevice, ID3D12Device,
-        ID3D12Heap, ID3D12Resource,
+        ID3D12Heap, ID3D12Pageable, ID3D12Resource,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
     use super::{
-        Priority, counts, enabled_for_local_budget, flag_on, for_texture_flags, set_heap,
-        set_resource,
+        Priority, counts, enabled_for_local_budget, flag_on, for_texture_flags, set_pageable,
     };
+    use windows::core::Interface;
 
     #[test]
     fn env_flag_parses_explicit_overrides_and_empty_means_default() {
@@ -393,7 +399,15 @@ mod tests {
             )
         }
         .expect("CreateCommittedResource (default) failed");
-        set_resource(&device, uav_buf.as_ref().unwrap(), Priority::Elevated);
+        // Bypass `enabled()`/`set_resource` on purpose: this test creates a
+        // standalone device without the host, so the policy gate would no-op
+        // every call; what is under test is the COM call itself.
+        let uav_pageable = uav_buf
+            .as_ref()
+            .unwrap()
+            .cast::<ID3D12Pageable>()
+            .expect("resource is pageable");
+        set_pageable(&device, &uav_pageable, Priority::Elevated);
 
         // 2. Committed UPLOAD buffer -> Low.
         let upload_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
@@ -411,7 +425,12 @@ mod tests {
             )
         }
         .expect("CreateCommittedResource (upload) failed");
-        set_resource(&device, upload_buf.as_ref().unwrap(), Priority::Low);
+        let upload_pageable = upload_buf
+            .as_ref()
+            .unwrap()
+            .cast::<ID3D12Pageable>()
+            .expect("resource is pageable");
+        set_pageable(&device, &upload_pageable, Priority::Low);
 
         // 3. Card ID3D12Heap -> Critical.
         let heap_desc = D3D12_HEAP_DESC {
@@ -423,7 +442,12 @@ mod tests {
         let mut card_heap: Option<ID3D12Heap> = None;
         // SAFETY: plain heap creation.
         unsafe { device.CreateHeap(&heap_desc, &mut card_heap) }.expect("CreateHeap failed");
-        set_heap(&device, card_heap.as_ref().unwrap(), Priority::Critical);
+        let heap_pageable = card_heap
+            .as_ref()
+            .unwrap()
+            .cast::<ID3D12Pageable>()
+            .expect("heap is pageable");
+        set_pageable(&device, &heap_pageable, Priority::Critical);
 
         let after = counts();
         assert_eq!(after[0] - before[0], 1, "Critical heap priority should succeed");
