@@ -74,6 +74,12 @@ class LocaleCheckTests(unittest.TestCase):
         intact = {"tag": "en", "messages": {"hello": "Hallo"}}
         result = run_check({"en.json": EN, "de.json": intact})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # The walk is recursive: a damaged key nested inside a metadata
+        # object fails too, not only at the root.
+        nested = {"meta": {"ta\ufffd": "en"}, "messages": {"hello": "Hallo"}}
+        result = run_check({"en.json": EN, "de.json": nested})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("U+FFFD", result.stdout)
 
     def test_word_internal_question_mark_in_english_fails(self):
         # en.json must not exempt itself: a corrupted English value is
