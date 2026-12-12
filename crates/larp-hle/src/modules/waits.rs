@@ -17,6 +17,8 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObjectEx as host_wait_for_single_object_ex,
 };
 
+use larp_core::config::parse_saturating_u128;
+
 use crate::{HleModule, hle_export, runtime};
 
 /// `Sleep(ms)`: the return address is the place, and it is on the stack
@@ -46,33 +48,14 @@ const MAX_WAIT_SPIN_US: u32 = 200;
 /// Poll cadence while the title's wait is in its short spin window.
 const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(1);
 
-/// A non-negative decimal integer, saturating at `u64::MAX`: a positive
-/// value past the width is still a large value (it clamps to the cap
-/// below), not malformed input. Malformed (empty, negative, non-digit)
-/// reads as `None`.
-fn parse_saturating_u64(raw: &str) -> Option<u64> {
-    let v = raw.trim();
-    let v = v.strip_prefix('+').unwrap_or(v);
-    if v.is_empty() {
-        return None;
-    }
-    let mut acc: u64 = 0;
-    for b in v.bytes() {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        acc = acc.saturating_mul(10).saturating_add(u64::from(b - b'0'));
-    }
-    Some(acc)
-}
-
 /// Parse the opt-in spin window, keeping malformed values and unset values off.
-/// Parsed saturating (see [`parse_saturating_u64`]) so a value past
-/// `u32::MAX` -- or past `u64::MAX` -- clamps to the cap like any other
-/// too-large value, instead of failing to parse and reading as off.
+/// Parsed saturating (see [`larp_core::config::parse_saturating_u128`]) so a
+/// value past `u32::MAX` -- or past `u128::MAX` -- clamps to the cap like
+/// any other too-large value, instead of failing to parse and reading as
+/// off. The cap is applied before narrowing to `u32`.
 fn parse_wait_spin_us(raw: Option<&str>) -> u32 {
-    let parsed = raw.and_then(parse_saturating_u64).unwrap_or(0);
-    parsed.min(u64::from(MAX_WAIT_SPIN_US)) as u32
+    let parsed = raw.and_then(parse_saturating_u128).unwrap_or(0);
+    parsed.min(u128::from(MAX_WAIT_SPIN_US)) as u32
 }
 
 /// The spin window is fixed at module initialization, before title imports are resolved.
@@ -80,13 +63,13 @@ fn wait_spin_us() -> u32 {
     static SPIN_US: OnceLock<u32> = OnceLock::new();
     *SPIN_US.get_or_init(|| {
         let raw = std::env::var("LARP_WAIT_SPIN_US").ok();
-        let requested = raw.as_deref().and_then(parse_saturating_u64);
+        let requested = raw.as_deref().and_then(parse_saturating_u128);
         let spin_us = parse_wait_spin_us(raw.as_deref());
 
         if let Some(requested) = requested {
-            if requested > u64::from(MAX_WAIT_SPIN_US) {
+            if requested > u128::from(MAX_WAIT_SPIN_US) {
                 tracing::warn!(
-                    requested_us = requested,
+                    requested_us = requested.min(u128::from(u64::MAX)) as u64,
                     max_us = MAX_WAIT_SPIN_US,
                     "LARP_WAIT_SPIN_US was clamped"
                 );

@@ -49,6 +49,10 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+/// The saturating decimal parser shared with the other numeric env
+/// readers.
+use larp_core::config::parse_saturating_u128;
+
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
@@ -137,25 +141,7 @@ fn retained_cap(value: Option<&str>) -> u64 {
     mb.saturating_mul(1 << 20).min(u128::from(u64::MAX)) as u64
 }
 
-/// A non-negative decimal integer, saturating at `u128::MAX`: a positive
-/// value past the width is still an enormous value (it saturates the cap
-/// above), not malformed input. Malformed (empty, negative, non-digit)
-/// reads as `None`, so the caller falls back to its default.
-fn parse_saturating_u128(raw: &str) -> Option<u128> {
-    let v = raw.trim();
-    let v = v.strip_prefix('+').unwrap_or(v);
-    if v.is_empty() {
-        return None;
-    }
-    let mut acc: u128 = 0;
-    for b in v.bytes() {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        acc = acc.saturating_mul(10).saturating_add(u128::from(b - b'0'));
-    }
-    Some(acc)
-}
+
 
 fn retained_cap_now() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
