@@ -339,6 +339,15 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Opt-in external DLLs (LARP_LOAD_DLLS, alias VICTORY_LOAD_DLLS) learn
+    // the title is mapped here: the image is mapped, its imports are bound
+    // and every hook above is placed, and the entry point has not run yet.
+    // `exe` is the original game path, not the prepared cache copy. This
+    // sits past the `!execute` return, so a run that does not start the
+    // title loads no external DLLs either.
+    // SAFETY: imports are bound and no title code has run; the user named
+    // these DLLs through the environment.
+    unsafe { image.load_external_dlls(exe) };
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);

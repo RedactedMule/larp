@@ -20,6 +20,11 @@
 //! 5. initialise the title's DLLs, then run TLS callbacks and the entry
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
+//!
+//! Between binding imports and running the entry point, the opt-in
+//! external DLLs named by `LARP_LOAD_DLLS` (alias `VICTORY_LOAD_DLLS`)
+//! are loaded and told the image is mapped (see [`VictoryTitleInfo`]);
+//! unset or empty loads none.
 
 mod console_insn;
 mod crash;
@@ -58,8 +63,8 @@ pub use tls::title_tls_index;
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
-    load_title_dlls,
+    BindReport, LoadedImage, MissingImport, SlotError, VictoryTitleInfo, WithTitleDlls, load,
+    load_title_dll, load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

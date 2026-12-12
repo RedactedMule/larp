@@ -1,9 +1,9 @@
 //! Loading a prepared image as a real Windows module and binding it.
 
 use std::collections::HashSet;
-use std::ffi::{CString, c_void};
+use std::ffi::{CString, OsStr, c_void};
 use std::io::{ErrorKind, Read};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicU64;
 use anyhow::{Context, Result, bail};
 use larp_pe::{ImageInfo, ImportSymbol};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LoadLibraryW};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
@@ -48,6 +48,129 @@ pub struct BindReport {
     pub host: usize,
     pub title: usize,
     pub missing: Vec<MissingImport>,
+}
+
+/// Host-info ABI v1 (ScriptHook VI `host_info.h`): describes the mapped
+/// title image to an external DLL's `victory_on_title_mapped` export.
+///
+/// `exe_path` is a NUL-terminated wide string naming the *original* game
+/// executable, not the prepared cache copy [`load`] mapped.
+#[repr(C)]
+pub struct VictoryTitleInfo {
+    pub struct_size: u32,
+    pub version: u32,
+    pub image_base: *const c_void,
+    pub image_size: u64,
+    pub exe_path: *const u16,
+}
+
+// The ABI v1 layout is fixed: 2 x u32, pointer, u64, pointer on the
+// 64-bit host this loader requires.
+const _: () = assert!(std::mem::size_of::<VictoryTitleInfo>() == 32);
+
+/// The `victory_on_title_mapped` export signature (ABI v1): returns a
+/// status the caller logs (0 is success, nonzero is failure).
+type VictoryOnTitleMapped = unsafe extern "C" fn(*const VictoryTitleInfo) -> i32;
+
+/// The DLL paths named by the opt-in `LARP_LOAD_DLLS` /
+/// `VICTORY_LOAD_DLLS` environment variables: `;`-separated, whitespace
+/// trimmed, surrounding quotes stripped (a whole value quoted by cmd,
+/// or per-entry quotes from `set VAR="a;b"`), empty entries ignored.
+/// `LARP_LOAD_DLLS` wins when it names at least one entry; an unset or
+/// empty primary falls through to the `VICTORY_LOAD_DLLS` alias (for
+/// VIrage compatibility) — the same empty-counts-as-unset rule
+/// `larp_core::config::env_path_aliased` applies to the dir variables.
+fn parse_load_dlls(larp: Option<&OsStr>, victory: Option<&OsStr>) -> Vec<PathBuf> {
+    let entries = parse_load_list(larp);
+    if !entries.is_empty() {
+        return entries;
+    }
+    parse_load_list(victory)
+}
+
+fn parse_load_list(raw: Option<&OsStr>) -> Vec<PathBuf> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let wide: Vec<u16> = raw.encode_wide().collect();
+    let whole = strip_surrounding_quotes(trim_wide(&wide));
+    whole
+        .split(|unit| *unit == u16::from(b';'))
+        .filter_map(|part| {
+            let part = strip_surrounding_quotes(trim_wide(part));
+            if part.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(std::ffi::OsString::from_wide(part)))
+            }
+        })
+        .collect()
+}
+
+/// `part` without one pair of surrounding `"` quotes, if it has both.
+fn strip_surrounding_quotes(part: &[u16]) -> &[u16] {
+    if part.len() >= 2
+        && part[0] == u16::from(b'"')
+        && part[part.len() - 1] == u16::from(b'"')
+    {
+        &part[1..part.len() - 1]
+    } else {
+        part
+    }
+}
+
+/// `part` without leading or trailing ASCII whitespace (the trailing
+/// space `cmd`'s `set VAR=value && ...` leaves behind included).
+fn trim_wide(part: &[u16]) -> &[u16] {
+    let is_space = |unit: &u16| matches!(*unit, 0x0009..=0x000D | 0x0020);
+    let start = part.iter().position(|unit| !is_space(unit)).unwrap_or(part.len());
+    let end = part.iter().rposition(|unit| !is_space(unit)).map_or(start, |i| i + 1);
+    &part[start..end]
+}
+
+/// Loads one external DLL and resolves its `victory_on_title_mapped`
+/// export, returning the module handle (as `usize`, for dedup) and the
+/// callback. A DLL that fails to load or lacks the export is logged and
+/// skipped (`None`), so one bad entry never stops the others. What this
+/// cannot soften: once loaded, the DLL's own code runs — a DLL that
+/// blocks or crashes inside the callback takes the process with it.
+/// Only name DLLs you trust as much as the title's own. A loaded DLL
+/// stays mapped for the life of the process.
+///
+/// The callback contract (also in `docs/environment-variables.md`): it
+/// runs on this thread, before title code, with no title TLS installed;
+/// it must not call into title code, block indefinitely, or throw
+/// across the ABI, and it must copy `info.exe_path` if it keeps it
+/// beyond the call.
+///
+/// # Safety
+/// `LoadLibraryW` runs the DLL's `DllMain`. `path` is the resolved path
+/// the caller chose to load.
+unsafe fn load_external_dll(path: &Path) -> Option<(usize, VictoryOnTitleMapped)> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is a NUL-terminated path.
+    let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if module.is_null() {
+        tracing::warn!(
+            path = %path.display(),
+            error = %std::io::Error::last_os_error(),
+            "external DLL failed to load, skipped"
+        );
+        return None;
+    }
+    // SAFETY: a valid module handle and a NUL-terminated export name.
+    let export = unsafe { GetProcAddress(module, c"victory_on_title_mapped".as_ptr().cast()) };
+    let Some(export) = export else {
+        tracing::warn!(
+            path = %path.display(),
+            error = %std::io::Error::last_os_error(),
+            "external DLL has no victory_on_title_mapped export, skipped"
+        );
+        return None;
+    };
+    // SAFETY: `victory_on_title_mapped` matches `VictoryOnTitleMapped`.
+    let callback: VictoryOnTitleMapped = unsafe { std::mem::transmute(export) };
+    Some((module as usize, callback))
 }
 
 /// Writes the prepared copy into `dir` and maps it with the Windows loader.
@@ -479,6 +602,77 @@ impl LoadedImage {
         Ok(report)
     }
 
+    /// Loads the opt-in external DLLs named by `LARP_LOAD_DLLS` (or its
+    /// alias `VICTORY_LOAD_DLLS`; see [`parse_load_dlls`]) and notifies
+    /// each of them that this image is mapped, per the host-info ABI v1
+    /// ([`VictoryTitleInfo`]). Unset or empty means nothing is loaded.
+    ///
+    /// `exe_path` is the original game executable path, handed to the
+    /// DLLs rather than the prepared cache copy this image was mapped
+    /// from.
+    ///
+    /// # Safety
+    /// Runs code from the user-named DLLs. Imports must be bound and the
+    /// title entry point must not have run yet.
+    pub unsafe fn load_external_dlls(&self, exe_path: &Path) {
+        let dlls = parse_load_dlls(
+            std::env::var_os("LARP_LOAD_DLLS").as_deref(),
+            std::env::var_os("VICTORY_LOAD_DLLS").as_deref(),
+        );
+        if dlls.is_empty() {
+            return;
+        }
+        // The path handed over is absolutized once, here: it stays
+        // meaningful wherever a DLL resolves it (the process working
+        // directory is the runner's, not the game's).
+        let exe_absolute =
+            std::path::absolute(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
+        let exe_dir = exe_absolute.parent().map(Path::to_path_buf);
+        let exe_wide: Vec<u16> =
+            exe_absolute.as_os_str().encode_wide().chain(Some(0)).collect();
+        let info = VictoryTitleInfo {
+            struct_size: std::mem::size_of::<VictoryTitleInfo>() as u32,
+            version: 1,
+            image_base: self.base() as *const c_void,
+            image_size: u64::from(self.info.size_of_image),
+            exe_path: exe_wide.as_ptr(),
+        };
+        let mut seen: HashSet<usize> = HashSet::new();
+        for dll in &dlls {
+            // Relative entries resolve beside the game executable (the
+            // mod layout), never against the process working directory
+            // or PATH, which a harness sets for itself.
+            let resolved = match (&exe_dir, dll.is_relative()) {
+                (Some(dir), true) => dir.join(dll),
+                _ => dll.clone(),
+            };
+            let Some((module, callback)) = load_external_dll(&resolved) else {
+                continue;
+            };
+            if !seen.insert(module) {
+                tracing::warn!(
+                    path = %resolved.display(),
+                    "external DLL already loaded through another entry, duplicate skipped"
+                );
+                continue;
+            }
+            tracing::info!(
+                path = %resolved.display(),
+                "calling victory_on_title_mapped in external DLL"
+            );
+            // SAFETY: `exe_wide` outlives the loop, imports are bound and
+            // the entry point has not run (see the safety contract).
+            let status = unsafe { callback(&info) };
+            if status != 0 {
+                tracing::warn!(
+                    path = %resolved.display(),
+                    status,
+                    "external DLL returned a nonzero status for the mapped title image"
+                );
+            }
+        }
+    }
+
     /// The IAT slot (RVA) of the import of a DLL whose name holds `dll`
     /// (any case) and whose symbol name holds `symbol`, and the address it
     /// was bound to; None if the image has no such import.
@@ -763,8 +957,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        canonical_title_dir, normalize_title_dll_name, publish, staging_path, title_dll_file,
-        write_if_changed,
+        VictoryTitleInfo, canonical_title_dir, normalize_title_dll_name, parse_load_dlls, publish,
+        staging_path, title_dll_file, write_if_changed,
     };
 
     fn tmp_dir(tag: &str) -> PathBuf {
@@ -1024,5 +1218,82 @@ mod tests {
         file_symlink(&title.join("own.dll"), &title.join("alias.dll")).expect("inner link");
         let alias = title_dll_file(&title, "alias.dll").expect("alias.dll");
         assert_eq!(alias, Some(title.join("alias.dll")));
+    }
+
+    fn os(s: &str) -> std::ffi::OsString {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&s.encode_utf16().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn load_dlls_empty_and_unset_parse_to_nothing() {
+        assert_eq!(parse_load_dlls(None, None), Vec::<PathBuf>::new());
+        assert_eq!(parse_load_dlls(Some(&os("")), None), Vec::<PathBuf>::new());
+        assert_eq!(
+            parse_load_dlls(Some(&os(";;;")), None),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            parse_load_dlls(Some(&os("  ;\t; ")), None),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(parse_load_dlls(None, Some(&os(""))), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn load_dlls_split_on_semicolons_trim_and_skip_empty_entries() {
+        assert_eq!(
+            parse_load_dlls(Some(&os(r"a.dll;b.dll")), None),
+            vec![PathBuf::from("a.dll"), PathBuf::from("b.dll")]
+        );
+        assert_eq!(
+            parse_load_dlls(Some(&os("  a.dll ;\tb.dll\t;; c with spaces.dll ")), None),
+            vec![
+                PathBuf::from("a.dll"),
+                PathBuf::from("b.dll"),
+                PathBuf::from("c with spaces.dll"),
+            ]
+        );
+        // Quotes cmd keeps: per-entry and around the whole value.
+        assert_eq!(
+            parse_load_dlls(Some(&os(r#""C:\My Mods\a.dll";"C:\b.dll""#)), None),
+            vec![PathBuf::from(r"C:\My Mods\a.dll"), PathBuf::from(r"C:\b.dll")]
+        );
+        assert_eq!(
+            parse_load_dlls(Some(&os(r#""C:\a.dll;C:\b.dll""#)), None),
+            vec![PathBuf::from(r"C:\a.dll"), PathBuf::from(r"C:\b.dll")]
+        );
+    }
+
+    #[test]
+    fn load_dlls_alias_is_used_when_larp_load_dlls_is_unset_or_empty() {
+        assert_eq!(
+            parse_load_dlls(None, Some(&os("victory.dll"))),
+            vec![PathBuf::from("victory.dll")]
+        );
+        // LARP_LOAD_DLLS wins when it names entries...
+        assert_eq!(
+            parse_load_dlls(Some(&os("larp.dll")), Some(&os("victory.dll"))),
+            vec![PathBuf::from("larp.dll")]
+        );
+        // ...but an empty primary counts as unset, as in config's aliases.
+        assert_eq!(
+            parse_load_dlls(Some(&os("")), Some(&os("victory.dll"))),
+            vec![PathBuf::from("victory.dll")]
+        );
+        assert_eq!(
+            parse_load_dlls(Some(&os(" ; ")), Some(&os("victory.dll"))),
+            vec![PathBuf::from("victory.dll")]
+        );
+    }
+
+    #[test]
+    fn victory_title_info_layout_is_the_abi_v1_size() {
+        assert_eq!(std::mem::size_of::<VictoryTitleInfo>(), 32);
+        assert_eq!(std::mem::offset_of!(VictoryTitleInfo, struct_size), 0);
+        assert_eq!(std::mem::offset_of!(VictoryTitleInfo, version), 4);
+        assert_eq!(std::mem::offset_of!(VictoryTitleInfo, image_base), 8);
+        assert_eq!(std::mem::offset_of!(VictoryTitleInfo, image_size), 16);
+        assert_eq!(std::mem::offset_of!(VictoryTitleInfo, exe_path), 24);
     }
 }
