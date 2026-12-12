@@ -93,18 +93,45 @@ fn parse_load_list(raw: Option<&OsStr>) -> Vec<PathBuf> {
         return Vec::new();
     };
     let wide: Vec<u16> = raw.encode_wide().collect();
-    let whole = strip_surrounding_quotes(trim_wide(&wide));
-    whole
-        .split(|unit| *unit == u16::from(b';'))
-        .filter_map(|part| {
-            let part = strip_surrounding_quotes(trim_wide(part));
-            if part.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(std::ffi::OsString::from_wide(part)))
-            }
-        })
-        .collect()
+    let collected = |parts: Vec<&[u16]>| {
+        parts
+            .iter()
+            .filter_map(|part| {
+                let part = trim_wide(strip_surrounding_quotes(trim_wide(part)));
+                if part.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(std::ffi::OsString::from_wide(part)))
+                }
+            })
+            .collect::<Vec<PathBuf>>()
+    };
+    let whole = trim_wide(&wide);
+    // The whole value quoted as one string (`set VAR="a;b"`): exactly the
+    // two outer quotes, so strip them and split the inside plainly.
+    let quote_count = whole.iter().filter(|u| **u == u16::from(b'"')).count();
+    if quote_count == 2
+        && whole.first() == Some(&u16::from(b'"'))
+        && whole.last() == Some(&u16::from(b'"'))
+    {
+        let inner = &whole[1..whole.len() - 1];
+        return collected(inner.split(|unit| *unit == u16::from(b';')).collect());
+    }
+    // Otherwise split on `;` outside quotes, so per-entry quoted paths
+    // (which may contain the separator) survive to the strip above.
+    let mut parts: Vec<&[u16]> = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    for (i, unit) in whole.iter().enumerate() {
+        if *unit == u16::from(b'"') {
+            in_quotes = !in_quotes;
+        } else if *unit == u16::from(b';') && !in_quotes {
+            parts.push(&whole[start..i]);
+            start = i + 1;
+        }
+    }
+    parts.push(&whole[start..]);
+    collected(parts)
 }
 
 /// `part` without one pair of surrounding `"` quotes, if it has both.
@@ -637,7 +664,7 @@ impl LoadedImage {
             image_size: u64::from(self.info.size_of_image),
             exe_path: exe_wide.as_ptr(),
         };
-        let mut seen: HashSet<usize> = HashSet::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
         for dll in &dlls {
             // Relative entries resolve beside the game executable (the
             // mod layout), never against the process working directory
@@ -646,16 +673,27 @@ impl LoadedImage {
                 (Some(dir), true) => dir.join(dll),
                 _ => dll.clone(),
             };
-            let Some((module, callback)) = load_external_dll(&resolved) else {
-                continue;
-            };
-            if !seen.insert(module) {
+            // Dedup before loading, on the canonical path: the same file
+            // named twice (or via `.\` spellings) is notified once, and a
+            // duplicate entry does not even bump the loader refcount.
+            // (Hardlink aliases canonicalize differently and can still
+            // double-notify; catching those needs file identity via the
+            // handle — not worth it for an opt-in list.)
+            let key = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+            if !seen.insert(key) {
                 tracing::warn!(
                     path = %resolved.display(),
                     "external DLL already loaded through another entry, duplicate skipped"
                 );
                 continue;
             }
+            tracing::info!(path = %resolved.display(), "loading external DLL");
+            // SAFETY: `resolved` is the path the user named (relative
+            // entries resolved beside the game exe above).
+            let loaded = unsafe { load_external_dll(&resolved) };
+            let Some((_module, callback)) = loaded else {
+                continue;
+            };
             tracing::info!(
                 path = %resolved.display(),
                 "calling victory_on_title_mapped in external DLL"
@@ -1262,6 +1300,10 @@ mod tests {
         assert_eq!(
             parse_load_dlls(Some(&os(r#""C:\a.dll;C:\b.dll""#)), None),
             vec![PathBuf::from(r"C:\a.dll"), PathBuf::from(r"C:\b.dll")]
+        );
+        assert_eq!(
+            parse_load_dlls(Some(&os(r#"" a.dll ";b.dll"#)), None),
+            vec![PathBuf::from("a.dll"), PathBuf::from("b.dll")]
         );
     }
 
