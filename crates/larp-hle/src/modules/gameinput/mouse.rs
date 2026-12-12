@@ -45,19 +45,41 @@ pub enum ControlsMode {
 pub fn controls_mode() -> ControlsMode {
     static MODE: OnceLock<ControlsMode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        // VICTORY_CONTROLS is the alias a Victory-compatible harness
-        // (VIrage) sets; its `keyboard` value already maps to Mnk below.
-        let v = std::env::var("LARP_CONTROLS")
-            .or_else(|_| std::env::var("DARNER_CONTROLS"))
-            .or_else(|_| std::env::var("VICTORY_CONTROLS"))
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        match v.as_str() {
-            "mnk" | "kbm" | "kb" | "mouse" | "keyboard" => ControlsMode::Mnk,
-            "pad" | "controller" | "gamepad" => ControlsMode::Pad,
-            _ => ControlsMode::Auto,
+        // LARP_CONTROLS first, then the DARNER_ legacy, then the
+        // VICTORY_CONTROLS alias a Victory-compatible harness (VIrage)
+        // sets. An empty or quotes-only value counts as unset, as
+        // everywhere else (config::env_path_aliased); an unknown word
+        // warns once (this initializer runs once) instead of silently
+        // reading as Auto.
+        for name in ["LARP_CONTROLS", "DARNER_CONTROLS", "VICTORY_CONTROLS"] {
+            let raw = match std::env::var(name) {
+                Ok(v) => v,
+                Err(std::env::VarError::NotPresent) => continue,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    tracing::warn!(name, "controls mode is not text, using auto");
+                    return ControlsMode::Auto;
+                }
+            };
+            let trimmed = raw.trim();
+            let v = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(trimmed)
+                .trim()
+                .to_ascii_lowercase();
+            if v.is_empty() {
+                continue;
+            }
+            return match v.as_str() {
+                "mnk" | "kbm" | "kb" | "mouse" | "keyboard" => ControlsMode::Mnk,
+                "pad" | "controller" | "gamepad" => ControlsMode::Pad,
+                _ => {
+                    tracing::warn!(name, value = %v, "unknown controls mode, using auto");
+                    ControlsMode::Auto
+                }
+            };
         }
+        ControlsMode::Auto
     })
 }
 

@@ -100,23 +100,25 @@ pub fn env_path(name: &str) -> Option<PathBuf> {
 /// (or empty once its spaces and quotes are gone, as [`env_path`] reads it):
 /// the `LARP_*` name wins over the `VICTORY_*` alias whenever both are set.
 pub fn env_path_aliased(primary: &str, alias: &str) -> Option<PathBuf> {
-    let primary_path = std::env::var_os(primary).and_then(|v| env_path_value(&v));
-    if primary_path.is_some() {
-        return primary_path;
-    }
-    let alias_path = std::env::var_os(alias).and_then(|v| env_path_value(&v));
-    if let Some(path) = &alias_path {
+    let primary_value = std::env::var_os(primary);
+    let resolved = aliased_path(
+        primary_value.as_deref(),
+        std::env::var_os(alias).as_deref(),
+    );
+    if let Some(path) = &resolved {
         // Visible, not silent: a stray VICTORY_* in the shell pointing
         // saves/settings at the other tree must be diagnosable from the
         // log alone ("my saves are gone" otherwise).
-        tracing::info!(
-            alias,
-            primary,
-            path = %path.display(),
-            "using the VICTORY_* alias: the LARP_* folder variable is unset"
-        );
+        if primary_value.as_deref().and_then(env_path_value).is_none() {
+            tracing::info!(
+                alias,
+                primary,
+                path = %path.display(),
+                "using the VICTORY_* alias: the LARP_* folder variable is unset"
+            );
+        }
     }
-    alias_path
+    resolved
 }
 
 /// [`env_path_aliased`] over the given values, each read as [`env_path_value`]
