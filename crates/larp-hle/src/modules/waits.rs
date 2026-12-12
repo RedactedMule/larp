@@ -46,13 +46,32 @@ const MAX_WAIT_SPIN_US: u32 = 200;
 /// Poll cadence while the title's wait is in its short spin window.
 const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(1);
 
+/// A non-negative decimal integer, saturating at `u64::MAX`: a positive
+/// value past the width is still a large value (it clamps to the cap
+/// below), not malformed input. Malformed (empty, negative, non-digit)
+/// reads as `None`.
+fn parse_saturating_u64(raw: &str) -> Option<u64> {
+    let v = raw.trim();
+    let v = v.strip_prefix('+').unwrap_or(v);
+    if v.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for b in v.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.saturating_mul(10).saturating_add(u64::from(b - b'0'));
+    }
+    Some(acc)
+}
+
 /// Parse the opt-in spin window, keeping malformed values and unset values off.
-/// Parsed as `u64` so a value past `u32::MAX` clamps to the cap like any
-/// other too-large value, instead of failing to parse and reading as off.
+/// Parsed saturating (see [`parse_saturating_u64`]) so a value past
+/// `u32::MAX` -- or past `u64::MAX` -- clamps to the cap like any other
+/// too-large value, instead of failing to parse and reading as off.
 fn parse_wait_spin_us(raw: Option<&str>) -> u32 {
-    let parsed = raw
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    let parsed = raw.and_then(parse_saturating_u64).unwrap_or(0);
     parsed.min(u64::from(MAX_WAIT_SPIN_US)) as u32
 }
 
@@ -61,9 +80,7 @@ fn wait_spin_us() -> u32 {
     static SPIN_US: OnceLock<u32> = OnceLock::new();
     *SPIN_US.get_or_init(|| {
         let raw = std::env::var("LARP_WAIT_SPIN_US").ok();
-        let requested = raw
-            .as_deref()
-            .and_then(|value| value.trim().parse::<u64>().ok());
+        let requested = raw.as_deref().and_then(parse_saturating_u64);
         let spin_us = parse_wait_spin_us(raw.as_deref());
 
         if let Some(requested) = requested {
@@ -200,6 +217,11 @@ mod tests {
         assert_eq!(parse_wait_spin_us(Some("4294967295")), MAX_WAIT_SPIN_US);
         // Past `u32::MAX`: clamps like the valid huge value above, not off.
         assert_eq!(parse_wait_spin_us(Some("4294967296")), MAX_WAIT_SPIN_US);
+        // Past `u64::MAX`: still a positive overflow, so it saturates and
+        // clamps to the cap instead of reading as off (`u64::MAX + 1`).
+        assert_eq!(parse_wait_spin_us(Some("18446744073709551615")), MAX_WAIT_SPIN_US);
+        assert_eq!(parse_wait_spin_us(Some("18446744073709551616")), MAX_WAIT_SPIN_US);
+        assert_eq!(parse_wait_spin_us(Some("99999999999999999999999999")), MAX_WAIT_SPIN_US);
         assert_eq!(parse_wait_spin_us(Some("not-a-number")), 0);
         assert_eq!(parse_wait_spin_us(Some("-1")), 0);
     }

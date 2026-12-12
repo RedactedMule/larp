@@ -281,36 +281,68 @@ pub fn defer_pixel_discards() -> bool {
     *ENABLED.get_or_init(|| larp_core::switch::on("LARP_DEFER_DISCARDS"))
 }
 
-/// A `LARP_SHADER_OPT` / `LARP_SHADER_LOOP_LIMIT` number, parsed as
-/// `u128` so a value past `u32::MAX` reaches the caller's clamp/mask
-/// instead of failing to parse and reading as the fallback. The `0x`
-/// prefix is case-insensitive, and a leading `+` may precede it (decimal
-/// parsing already accepts a leading `+`).
-fn parse_shader_number(value: Option<&str>) -> Option<u128> {
+/// The digits of a `LARP_SHADER_OPT` / `LARP_SHADER_LOOP_LIMIT` value and
+/// their radix: the `0x` prefix is case-insensitive, and a leading `+`
+/// may precede it (decimal parsing already accepts a leading `+`).
+fn shader_number_digits(value: Option<&str>) -> Option<(&str, u32)> {
     let v = value?.trim();
     let unsigned = v.strip_prefix('+').unwrap_or(v);
     if let Some(hex) = unsigned
         .strip_prefix("0x")
         .or_else(|| unsigned.strip_prefix("0X"))
     {
-        u128::from_str_radix(hex, 16).ok()
+        Some((hex, 16))
     } else {
-        v.parse::<u128>().ok()
+        Some((unsigned, 10))
     }
+}
+
+/// A `LARP_SHADER_OPT` / `LARP_SHADER_LOOP_LIMIT` number, saturating at
+/// `u128::MAX` so a value past `u32::MAX` (or past `u128::MAX`) reaches
+/// the caller's clamp instead of failing to parse and reading as the
+/// fallback. Malformed values (empty, negative, non-digit) are `None`.
+fn parse_shader_number(value: Option<&str>) -> Option<u128> {
+    let (digits, radix) = shader_number_digits(value)?;
+    if digits.is_empty() {
+        return None;
+    }
+    let radix128 = u128::from(radix);
+    let mut acc: u128 = 0;
+    for c in digits.chars() {
+        let d = c.to_digit(radix)?;
+        acc = acc.saturating_mul(radix128).saturating_add(u128::from(d));
+    }
+    Some(acc)
 }
 
 /// `LARP_SHADER_OPT`'s value; the established passes when it is unset or
 /// unreadable. Handle hoisting remains opt-in pending isolated runtime A/B.
-/// Masked in `u128`, so a bitmask past `u32::MAX` keeps its low pass bits
-/// instead of falling back to the established passes.
+/// The bitmask is folded in `u32` (wrapping), so a bitmask past `u32::MAX`
+/// keeps its low pass bits -- the documented contract in
+/// `docs/environment-variables.md` -- instead of falling back to the
+/// established passes, at any width (a past-`u128::MAX` value truncates
+/// the same way, rather than saturating to all-ones).
 fn parse_shader_opt(value: Option<&str>) -> u32 {
-    parse_shader_number(value)
-        .map_or(bitcode::opt::DEFAULT, |n| (n & u128::from(bitcode::opt::ALL)) as u32)
+    let Some((digits, radix)) = shader_number_digits(value) else {
+        return bitcode::opt::DEFAULT;
+    };
+    if digits.is_empty() {
+        return bitcode::opt::DEFAULT;
+    }
+    let mut low: u32 = 0;
+    for c in digits.chars() {
+        let Some(d) = c.to_digit(radix) else {
+            return bitcode::opt::DEFAULT;
+        };
+        low = low.wrapping_mul(radix).wrapping_add(d);
+    }
+    low & bitcode::opt::ALL
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0. A value past `u32::MAX` clamps to `u32::MAX`, like
-/// that valid huge value, instead of reading as the default.
+/// that valid huge value, instead of reading as the default; the
+/// saturating parse above makes that hold past `u128::MAX` too.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
     match parse_shader_number(value) {
         Some(n) if n > 0 => n.min(u128::from(u32::MAX)) as u32,
@@ -341,6 +373,19 @@ mod shader_env_tests {
         assert_eq!(parse_shader_opt(Some("4294967295")), ALL);
         assert_eq!(parse_shader_opt(None), DEFAULT);
         assert_eq!(parse_shader_opt(Some("junk")), DEFAULT);
+        // Past `u128::MAX` (`2^128`): the low 32 bits are still the low
+        // pass bits, so truncation is the same at this width -- not the
+        // fallback, and not a saturating all-ones mask.
+        assert_eq!(
+            parse_shader_opt(Some("340282366920938463463374607431768211456")),
+            0
+        );
+        assert_eq!(
+            parse_shader_opt(Some("340282366920938463463374607431768211472")),
+            16
+        );
+        let hex_over_u128 = format!("0x1{}", "0".repeat(32));
+        assert_eq!(parse_shader_opt(Some(&hex_over_u128)), 0);
     }
 
     #[test]
@@ -352,6 +397,14 @@ mod shader_env_tests {
         assert_eq!(parse_loop_limit(Some("4294967295")), u32::MAX);
         assert_eq!(parse_loop_limit(Some("4294967296")), u32::MAX);
         assert_eq!(parse_loop_limit(Some("0x100000000")), u32::MAX);
+        // Past `u128::MAX` (`2^128`): saturates, then clamps like any
+        // other too-large value, instead of reading as the default.
+        assert_eq!(
+            parse_loop_limit(Some("340282366920938463463374607431768211456")),
+            u32::MAX
+        );
+        let hex_over_u128 = format!("0x1{}", "0".repeat(32));
+        assert_eq!(parse_loop_limit(Some(&hex_over_u128)), u32::MAX);
         assert_eq!(parse_loop_limit(Some("0")), DEFAULT_LOOP_LIMIT);
         assert_eq!(parse_loop_limit(None), DEFAULT_LOOP_LIMIT);
         assert_eq!(parse_loop_limit(Some("junk")), DEFAULT_LOOP_LIMIT);

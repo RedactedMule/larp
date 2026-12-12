@@ -132,9 +132,29 @@ const RETAINED_MB_DEFAULT: u64 = 1024;
 /// default.
 fn retained_cap(value: Option<&str>) -> u64 {
     let mb = value
-        .and_then(|v| v.trim().parse::<u128>().ok())
+        .and_then(parse_saturating_u128)
         .unwrap_or(u128::from(RETAINED_MB_DEFAULT));
     mb.saturating_mul(1 << 20).min(u128::from(u64::MAX)) as u64
+}
+
+/// A non-negative decimal integer, saturating at `u128::MAX`: a positive
+/// value past the width is still an enormous value (it saturates the cap
+/// above), not malformed input. Malformed (empty, negative, non-digit)
+/// reads as `None`, so the caller falls back to its default.
+fn parse_saturating_u128(raw: &str) -> Option<u128> {
+    let v = raw.trim();
+    let v = v.strip_prefix('+').unwrap_or(v);
+    if v.is_empty() {
+        return None;
+    }
+    let mut acc: u128 = 0;
+    for b in v.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.saturating_mul(10).saturating_add(u128::from(b - b'0'));
+    }
+    Some(acc)
 }
 
 fn retained_cap_now() -> u64 {
