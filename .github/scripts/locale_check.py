@@ -103,7 +103,7 @@ for p in paths:
     for s in strings([val for name, val in data.items() if name != 'messages']):
         problems = corruption_problems(s, any_question=True)
         if problems:
-            print(f'::error file={esc(p)}::{problems[0]} in string value: {repr(s)}')
+            print(f'::error file={esc(p)}::{problems[0]} in string value: {esc(ascii(s))}')
             ok = False
             break
     is_en = os.path.basename(p) == 'en.json'
@@ -122,10 +122,12 @@ for p in paths:
         # '??' are corruption everywhere, en.json included. en.json is
         # never compared against itself for the bare-'?' rule.
         en_v = en.get(k)
-        any_question = not is_en and not (isinstance(en_v, str) and '?' in en_v)
+        any_question = not is_en and not (
+            isinstance(en_v, str) and '?' in URL_RE.sub('', en_v)
+        )
         problems = corruption_problems(v, any_question=any_question)
         if problems:
-            print(f'::error file={esc(p)}::{problems[0]} for key {esc(k)}: {repr(v)}')
+            print(f'::error file={esc(p)}::{problems[0]} for key {esc(k)}: {esc(ascii(v))}')
             ok = False
 if not ok:
     sys.exit(1)

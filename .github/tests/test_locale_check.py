@@ -99,6 +99,17 @@ class LocaleCheckTests(unittest.TestCase):
             result = run_check({"en.json": EN, "de.json": {"messages": {"hello": bad}}})
             self.assertNotEqual(result.returncode, 0, repr(bad) + result.stdout + result.stderr)
 
+    def test_consecutive_and_word_internal_question_marks_fail_even_on_english_question_keys(self):
+        # Pin the two checks independently of the bare-'?' rule: the
+        # English source has a '?', so only '??' / word-internal can fire.
+        en = {"messages": {"q": "Reset?"}}
+        result = run_check({"en.json": en, "de.json": {"messages": {"q": "??"}}})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("consecutive", result.stdout)
+        result = run_check({"en.json": en, "de.json": {"messages": {"q": "Zur?cksetzen?"}}})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("word-internal", result.stdout)
+
     def test_valid_question_marks_pass(self):
         # Sentence-final '?' matching an English '?' (incl. inverted-¿
         # and spaced forms), and a fullwidth '？' with no English '?'.
