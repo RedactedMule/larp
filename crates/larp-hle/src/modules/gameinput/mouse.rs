@@ -1513,7 +1513,11 @@ fn store() -> &'static Mutex<LiveStore> {
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
         // #4559: on by default; `wheel_phone_back = 0` keeps Ctrl a lean key at the wheel.
-        let wheel_phone_back = custom.get("wheel_phone_back").is_none_or(|v| on_off(v));
+        // (Its ini word test stays the pre-refactor closure's: `1`/`true`/`on`
+        // only, no trimming -- the shared switch reader above is for env vars.)
+        let wheel_phone_back = custom
+            .get("wheel_phone_back")
+            .is_none_or(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"));
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         WHEEL_RADIAL_PANELS.store(wheel_radial_panels, Ordering::Relaxed);
         WHEEL_PHONE_BACK.store(wheel_phone_back, Ordering::Relaxed);
