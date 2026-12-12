@@ -109,7 +109,8 @@ pub fn exact_on(name: &str, word: &str) -> bool {
     exact_on_in(name, std::env::var_os(name).as_deref(), word)
 }
 
-fn exact_on_in(name: &str, value: Option<&OsStr>, word: &str) -> bool {
+/// [`exact_on`] of a value already read; `name` is only for the warning.
+pub fn exact_on_in(name: &str, value: Option<&OsStr>, word: &str) -> bool {
     let [a, b, c, d] = OFF_WORDS;
     let accepted = [word, a, b, c, d];
     word_in(name, value, &accepted).is_some_and(|found| found.eq_ignore_ascii_case(word))
