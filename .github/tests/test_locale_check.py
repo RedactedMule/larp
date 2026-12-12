@@ -50,6 +50,19 @@ class LocaleCheckTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Duplicate key", result.stdout)
 
+    def test_duplicate_root_keys_fail(self):
+        # Regression: a duplicated root "messages" key was invisible to
+        # the messages-level dupe check (the second object replaces the
+        # first when selected), so the root dupes must be reported first.
+        result = run_check(
+            {
+                "en.json": EN,
+                "zz_rootdupes.json": '{"messages": {"hello": "Hallo"}, "messages": {"hello": "Welt"}}',
+            }
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Duplicate key at root: messages", result.stdout)
+
     def test_parse_failure_fails(self):
         result = run_check({"en.json": EN, "zz_broken.json": "{not json"})
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)

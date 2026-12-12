@@ -52,6 +52,11 @@ for p in paths:
     if p not in catalogs:
         continue
     data = catalogs[p]
+    # The root object's own dupes first: selecting `messages` below would
+    # keep only the last duplicate root key and hide the rest.
+    for k in getattr(data, 'dupes', []):
+        print(f'::error file={p}::Duplicate key at root: {k}')
+        ok = False
     messages = data.get('messages') if isinstance(data, dict) else None
     if not isinstance(messages, dict):
         print(f'::error file={p}::Missing or invalid messages object.')
